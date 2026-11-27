@@ -112,12 +112,35 @@ class XRocket:
         links = r.get("links") or {}
         return str(r["id"]), links.get("telegramBotLink") or links.get("webLink")
 
+    @staticmethod
+    def _items(r: dict) -> list[dict]:
+        r = r.get("data", r) if isinstance(r, dict) else {}
+        if isinstance(r, list):
+            return r
+        if "id" in r:
+            return [r]
+        return r.get("items") or r.get("results") or []
+
     async def statuses(self, ids: list[str]) -> dict[str, str]:
+        """Статус каждого счёта: GET /invoices/{id}, а если так нельзя — последние счета списком."""
+        found: dict[str, str] = {}
         async with httpx.AsyncClient(timeout=20) as c:
-            r = await _json(await c.get(f"{self.base}/invoices", headers=self.headers,
-                                        params={"ids": ",".join(ids), "limit": 100}), "xRocket")
-        r = r["data"] if isinstance(r.get("data"), dict) else r
-        return {str(i["id"]): i["status"] for i in r.get("items", [])}
+            for i in ids:
+                resp = await c.get(f"{self.base}/invoices/{i}", headers=self.headers)
+                if resp.status_code >= 400:
+                    log.warning("xRocket GET /invoices/%s: %s %s", i, resp.status_code, resp.text[:300])
+                    break
+                for item in self._items(resp.json()):
+                    found[str(item.get("id"))] = str(item.get("status", "")).lower()
+            missing = [i for i in ids if i not in found]
+            if missing:
+                resp = await c.get(f"{self.base}/invoices", headers=self.headers, params={"limit": 100})
+                if resp.status_code >= 400:
+                    log.warning("xRocket GET /invoices: %s %s", resp.status_code, resp.text[:300])
+                else:
+                    for item in self._items(resp.json()):
+                        found.setdefault(str(item.get("id")), str(item.get("status", "")).lower())
+        return found
 
 
 PROVIDERS = {}

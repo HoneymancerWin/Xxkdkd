@@ -15,7 +15,11 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(admin.router)  # раньше клиентского: админ вводит тексты и отвечает в чат поддержки
     dp.include_router(user.router)
-    await asyncio.gather(dp.start_polling(*bots), shop.poll_loop({bot.id: bot for bot in bots}))
+    checker = asyncio.create_task(shop.poll_loop({bot.id: bot for bot in bots}))
+    try:
+        await dp.start_polling(*bots)  # при остановке сервиса возвращается сразу
+    finally:
+        checker.cancel()  # иначе проверка оплат держала процесс и перезапуск висел полторы минуты
 
 
 if __name__ == "__main__":
