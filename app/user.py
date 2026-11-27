@@ -90,7 +90,8 @@ async def buy(c: CallbackQuery, bot: Bot) -> None:
         await c.answer()
         return
     lang = db.user_lang(c.from_user.id)
-    order_id = db.create_order(c.from_user.id, n)
+    me = await bot.me()
+    order_id = db.create_order(c.from_user.id, n, f"@{me.username}")
     await c.answer()
     btn = manager_button(lang)
     await c.message.answer(db.setting("buy_text", lang).replace("{order}", str(order_id)),
@@ -98,7 +99,8 @@ async def buy(c: CallbackQuery, bot: Bot) -> None:
     who = f"@{c.from_user.username}" if c.from_user.username else c.from_user.first_name
     for admin in ADMIN_IDS:
         try:
-            await bot.send_message(admin, f"🆕 Заказ #{order_id}\n{db.tr(n['label'], 'ru')} · {n['price'] or '—'}\n"
+            await bot.send_message(admin, f"🆕 Заказ #{order_id} (бот @{me.username})\n"
+                                          f"{db.tr(n['label'], 'ru')} · {n['price'] or '—'}\n"
                                           f"Клиент: {who} (id <code>{c.from_user.id}</code>)", parse_mode="HTML")
         except Exception:
             pass

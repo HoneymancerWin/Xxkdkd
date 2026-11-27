@@ -24,7 +24,7 @@ CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, lang TEXT DEFAULT 'ru', created_at INTEGER);
 CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, node_id INTEGER, title TEXT, price TEXT,
-  status TEXT DEFAULT 'new', created_at INTEGER);
+  status TEXT DEFAULT 'new', created_at INTEGER, bot TEXT DEFAULT '');
 """
 
 # Тексты и подписи вне каталога. Меняются в боте: /admin → «Кнопки и тексты»
@@ -172,6 +172,8 @@ def init() -> None:
     conn.executescript(SCHEMA)
     for key, value in DEFAULT_SETTINGS.items():
         ex("INSERT OR IGNORE INTO settings VALUES (?, ?)", key, json.dumps(value, ensure_ascii=False))
+    if "bot" not in {r["name"] for r in q("PRAGMA table_info(orders)")}:
+        conn.execute("ALTER TABLE orders ADD COLUMN bot TEXT DEFAULT ''")
     if not q1("SELECT id FROM nodes LIMIT 1"):
         seed()
 
@@ -194,6 +196,6 @@ def set_lang(user_id: int, lang: str) -> None:
     ex("UPDATE users SET lang=? WHERE id=?", lang, user_id)
 
 
-def create_order(user_id: int, n: dict) -> int:
-    return ex("INSERT INTO orders(user_id, node_id, title, price, created_at) VALUES (?, ?, ?, ?, ?)",
-              user_id, n["id"], tr(n["label"], "ru"), n["price"], int(time.time())).lastrowid
+def create_order(user_id: int, n: dict, bot: str = "") -> int:
+    return ex("INSERT INTO orders(user_id, node_id, title, price, created_at, bot) VALUES (?, ?, ?, ?, ?, ?)",
+              user_id, n["id"], tr(n["label"], "ru"), n["price"], int(time.time()), bot).lastrowid

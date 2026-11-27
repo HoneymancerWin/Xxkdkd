@@ -1,6 +1,7 @@
 # Бот-магазин подписок на нейросети
 
 Telegram-бот: каталог (Claude, Codex и др.), тарифы, заказы, профиль, связь с менеджером, два языка (RU/EN).
+Можно запустить **несколько ботов сразу** (токены через запятую): каталог и заказы у них общие.
 **Все кнопки, тексты, фото и цены меняются прямо в боте** командой `/admin` — без правки кода.
 
 ## Структура меню (стартовая, всё можно поменять)
@@ -16,7 +17,7 @@ apt install -y python3 python3-venv git
 git clone https://github.com/HoneymancerWin/Xxkdkd.git /opt/shopbot
 cd /opt/shopbot
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
-cp .env.example .env && nano .env      # BOT_TOKEN и ADMIN_IDS
+cp .env.example .env && nano .env      # BOT_TOKENS (через запятую) и ADMIN_IDS
 venv/bin/python main.py
 ```
 

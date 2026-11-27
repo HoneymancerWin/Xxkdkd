@@ -215,6 +215,7 @@ async def cb_orders(c: CallbackQuery) -> None:
                   "ORDER BY o.id DESC LIMIT 20")
     lines = [f"#{o['id']} · {html.escape(o['title'])} · {html.escape(o['price'] or '—')} · "
              f"{'@' + o['username'] if o['username'] else html.escape(o['first_name'] or '')} · {o['status']}"
+             + (f" · {o['bot']}" if o["bot"] else "")
              for o in orders]
     await c.answer()
     await edit(c, "<b>Последние заказы</b>\n\n" + ("\n".join(lines) or "Пока нет заказов."),
