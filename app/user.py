@@ -1,106 +1,247 @@
-"""Клиентская часть: нижняя панель, каталог, заказы, профиль."""
+"""Клиентская часть: панель, каталог, оплата, чат с менеджером, заказы, профиль с рефералкой."""
+import html
 from datetime import datetime
 
 from aiogram import Bot, F, Router
-from aiogram.filters import CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.filters import CommandObject, CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import db
+from . import db, shop
 from .config import ADMIN_IDS
-from .ui import main_keyboard, manager_button, screen, show
+from .ui import b, main_keyboard, photo_input, remember_photo, screen, show
 
 router = Router()
-STATUS = {"new": "🕐 новый", "paid": "💳 оплачен", "done": "✅ выполнен", "cancelled": "✖️ отменён"}
+STATUS = {"pending": "🕐 ожидает оплаты", "review": "🔎 проверка оплаты", "paid": "💳 оплачен", "done": "✅ выполнен",
+          "cancelled": "✖️ отменён", "expired": "⌛️ счёт истёк"}
+
+
+def u_of(event) -> dict:
+    return db.ensure_user(event.from_user)
 
 
 @router.message(CommandStart())
-async def start(m: Message) -> None:
-    lang = db.ensure_user(m.from_user)["lang"]
-    await m.answer(db.setting("welcome", lang), reply_markup=main_keyboard(lang), parse_mode="HTML")
+async def start(m: Message, command: CommandObject) -> None:
+    ref = command.args or ""
+    referrer = int(ref[4:]) if ref.startswith("ref_") and ref[4:].isdigit() else 0
+    u = db.ensure_user(m.from_user, referrer)
+    db.set_user(u["id"], mode="")
+    await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
 
 
-async def open_catalog(m: Message) -> None:
-    await show(m, *screen(db.root(), db.user_lang(m.from_user.id)))
+async def open_catalog(m: Message, u: dict) -> None:
+    await show(m, *screen(db.root(), u))
 
 
-async def my_orders(m: Message) -> None:
-    lang = db.user_lang(m.from_user.id)
-    orders = db.q("SELECT * FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 20", m.from_user.id)
+async def my_orders(m: Message, u: dict) -> None:
+    lang = u["lang"]
+    orders = db.q("SELECT * FROM orders WHERE user_id=? AND status!='expired' ORDER BY id DESC LIMIT 15", u["id"])
     if not orders:
-        await m.answer(db.setting("orders_empty", lang))
+        all_node = db.q1("SELECT id FROM nodes WHERE kind='all' LIMIT 1")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_all_catalog", lang), f"n:{all_node['id']}")]]) \
+            if all_node else None
+        await m.answer(db.setting("orders_empty", lang), reply_markup=kb)
         return
-    lines = [f"#{o['id']} · {o['title']}" + (f" · {o['price']}" if o["price"] else "") +
-             f"\n{datetime.fromtimestamp(o['created_at']):%d.%m.%Y} · {STATUS.get(o['status'], o['status'])}"
-             for o in orders]
+    lines = [f"<b>#{o['id']}</b> · {html.escape(o['title'])} · {shop.usd(o['amount'])}\n"
+             f"{datetime.fromtimestamp(o['created_at']):%d.%m.%Y} · {STATUS.get(o['status'], o['status'])}" for o in orders]
     await m.answer(f"<b>{db.setting('btn_orders', lang)}</b>\n\n" + "\n\n".join(lines), parse_mode="HTML")
 
 
-async def profile(m: Message) -> None:
-    lang = db.user_lang(m.from_user.id)
-    count = db.q1("SELECT COUNT(*) AS n FROM orders WHERE user_id=?", m.from_user.id)["n"]
-    await m.answer(f"<b>{db.setting('btn_profile', lang)}</b>\n\n"
-                   f"ID: <code>{m.from_user.id}</code>\n"
-                   f"{'Имя' if lang == 'ru' else 'Name'}: {m.from_user.first_name or '—'}\n"
-                   f"{'Язык' if lang == 'ru' else 'Language'}: {'Русский' if lang == 'ru' else 'English'}\n"
-                   f"{'Заказов' if lang == 'ru' else 'Orders'}: {count}", parse_mode="HTML")
+async def profile(m: Message, u: dict) -> None:
+    lang = u["lang"]
+    stats = db.q1("SELECT COUNT(*) AS n, COALESCE(SUM(amount + bonus_used), 0) AS s FROM orders "
+                  "WHERE user_id=? AND status IN ('paid','done')", u["id"])
+    invited = db.q1("SELECT COUNT(*) AS n FROM users WHERE referrer=?", u["id"])["n"]
+    link = f"https://t.me/{(await m.bot.me()).username}?start=ref_{u['id']}"
+    ref = db.num("ref_percent", 5)
+    if lang == "ru":
+        text = (f"👤 <b>Профиль</b>\n\nID: <code>{u['id']}</code>\nЗаказов оплачено: {stats['n']} · "
+                f"Потрачено: {shop.usd(stats['s'])}\n🎁 Бонусный баланс: {shop.usd(u['bonus'])}\n\n"
+                f"🤝 <b>Приглашайте друзей</b>\nПолучайте {ref:g}% от каждой оплаты приглашённого бонусами — ими можно "
+                f"оплатить свои заказы.\nПриглашено: {invited}\n\nВаша ссылка:\n{link}")
+    else:
+        text = (f"👤 <b>Profile</b>\n\nID: <code>{u['id']}</code>\nPaid orders: {stats['n']} · Spent: {shop.usd(stats['s'])}"
+                f"\n🎁 Bonus balance: {shop.usd(u['bonus'])}\n\n🤝 <b>Invite friends</b>\nGet {ref:g}% of every payment "
+                f"of invited users as bonuses.\nInvited: {invited}\n\nYour link:\n{link}")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=db.setting("btn_share", lang), url=f"https://t.me/share/url?url={link}")],
+        [b(db.setting("btn_orders", lang), "orders")]])
+    await m.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 
-async def manager(m: Message) -> None:
-    lang = db.user_lang(m.from_user.id)
-    btn = manager_button(lang)
-    await m.answer(db.setting("manager_text", lang),
-                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn]]) if btn else None)
+async def manager(m: Message, u: dict) -> None:
+    lang = u["lang"]
+    username = db.setting("manager_username").strip()
+    text = db.setting("manager_text", lang).replace("{manager}", username or "")
+    await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_chat", lang), "chat")]]))
 
 
 PANEL = {"btn_catalog": open_catalog, "btn_orders": my_orders, "btn_profile": profile, "btn_manager": manager}
 
 
-@router.message(F.text)
-async def panel(m: Message) -> None:
-    db.ensure_user(m.from_user)
+async def start_chat(bot: Bot, chat_id: int, u: dict) -> None:
+    db.set_user(u["id"], mode="support")
+    await bot.send_message(chat_id, db.setting("chat_start", u["lang"]), parse_mode="HTML",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_end_chat", u["lang"]),
+                                                                                  "endchat")]]))
+
+
+async def relay_to_admins(m: Message, u: dict, title: str) -> None:
+    """Сообщение клиента — админам. Ответ админа реплаем на него уйдёт клиенту (см. admin.py)."""
+    me = await m.bot.me()
+    for admin in ADMIN_IDS:
+        try:
+            head = await m.bot.send_message(admin, f"{title} · бот @{me.username}\nОт: {shop.who(u['id'])}\n"
+                                                   f"<i>Ответьте на сообщение — ответ уйдёт клиенту.</i>",
+                                            parse_mode="HTML")
+            copy = await m.bot.copy_message(admin, m.chat.id, m.message_id)
+            for msg_id in (head.message_id, copy.message_id):
+                db.ex("INSERT OR REPLACE INTO support_map VALUES (?, ?, ?, ?)", m.bot.id, admin, msg_id, u["id"])
+        except Exception:
+            pass
+
+
+@router.message()
+async def any_message(m: Message) -> None:
+    u = u_of(m)
     for key, handler in PANEL.items():
-        if m.text in db.setting_variants(key):
-            await handler(m)
+        if m.text and m.text in db.setting_variants(key):
+            if key != "btn_manager":
+                db.set_user(u["id"], mode="")
+            await handler(m, u)
             return
-    await m.answer(db.setting("welcome", db.user_lang(m.from_user.id)),
-                   reply_markup=main_keyboard(db.user_lang(m.from_user.id)), parse_mode="HTML")
+    mode = u["mode"]
+    if mode == "support":
+        await relay_to_admins(m, u, "💬 Сообщение в чат поддержки")
+        return
+    if mode.startswith("promo:"):
+        code = db.q1("SELECT * FROM promo_codes WHERE code=?", (m.text or "").strip().upper())
+        node_id = int(mode[6:])
+        db.set_user(u["id"], mode="", promo=code["code"] if code else u["promo"])
+        await m.answer((db.setting("promo_ok", u["lang"]).replace("{code}", code["code"])
+                        .replace("{percent}", f"{code['percent']:g}")) if code else db.setting("promo_bad", u["lang"]))
+        if n := db.node(node_id):
+            await show(m, *screen(n, db.user(u["id"])))
+        return
+    if mode.startswith("receipt:") and (m.photo or m.document):
+        order_id = int(mode[8:])
+        db.set_user(u["id"], mode="")
+        db.ex("UPDATE orders SET status='review' WHERE id=? AND status='pending'", order_id)
+        o = db.q1("SELECT * FROM orders WHERE id=?", order_id)
+        await m.answer(db.setting("receipt_sent", u["lang"]))
+        for admin in ADMIN_IDS:
+            try:
+                await m.bot.copy_message(admin, m.chat.id, m.message_id)
+                await m.bot.send_message(admin, f"🧾 <b>Чек по заказу #{order_id}</b> (QR/СБП)\n{html.escape(o['title'])} · "
+                                                f"{shop.rub(o['amount'])} ₽ ({shop.usd(o['amount'])})\nКлиент: {shop.who(u['id'])}",
+                                         parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                             b("✅ Подтвердить оплату", f"rc:ok:{order_id}"),
+                                             b("❌ Отклонить", f"rc:no:{order_id}")]]))
+            except Exception:
+                pass
+        return
+    await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("n:"))
 async def open_node(c: CallbackQuery) -> None:
+    u = u_of(c)
     n = db.node(int(c.data[2:]))
     await c.answer()
-    if n:
-        await show(c, *screen(n, db.user_lang(c.from_user.id)))
+    if not n:
+        return
+    if n["kind"] == "manager":
+        db.set_user(u["id"], mode="support")
+    await show(c, *screen(n, u))
+
+
+@router.callback_query(F.data.startswith("all:"))
+async def all_page(c: CallbackQuery) -> None:
+    _, node_id, page = c.data.split(":")
+    await c.answer()
+    if n := db.node(int(node_id)):
+        await show(c, *screen(n, u_of(c), int(page)))
+
+
+@router.callback_query(F.data == "chat")
+async def chat(c: CallbackQuery) -> None:
+    await c.answer()
+    await start_chat(c.bot, c.message.chat.id, u_of(c))
+
+
+@router.callback_query(F.data == "endchat")
+async def end_chat(c: CallbackQuery) -> None:
+    u = u_of(c)
+    db.set_user(u["id"], mode="")
+    await c.answer()
+    await c.message.answer(db.setting("chat_end", u["lang"]))
+
+
+@router.callback_query(F.data == "orders")
+async def orders_cb(c: CallbackQuery) -> None:
+    await c.answer()
+    await my_orders(c.message, u_of(c))
 
 
 @router.callback_query(F.data.startswith("lang:"))
 async def change_lang(c: CallbackQuery) -> None:
     lang = c.data[5:]
-    db.set_lang(c.from_user.id, lang)
+    db.set_user(c.from_user.id, lang=lang)
     await c.answer("✅")
     await c.message.answer("✅ Язык: Русский" if lang == "ru" else "✅ Language: English", reply_markup=main_keyboard(lang))
-    await show(c, *screen(db.root(), lang))
+    await show(c, *screen(db.root(), u_of(c)))
 
 
-@router.callback_query(F.data.startswith("buy:"))
-async def buy(c: CallbackQuery, bot: Bot) -> None:
-    n = db.node(int(c.data[4:]))
-    if not n:
-        await c.answer()
-        return
-    lang = db.user_lang(c.from_user.id)
-    me = await bot.me()
-    order_id = db.create_order(c.from_user.id, n, f"@{me.username}")
+@router.callback_query(F.data.startswith("promo:"))
+async def promo(c: CallbackQuery) -> None:
+    u = u_of(c)
+    db.set_user(u["id"], mode=f"promo:{c.data[6:]}")
     await c.answer()
-    btn = manager_button(lang)
-    await c.message.answer(db.setting("buy_text", lang).replace("{order}", str(order_id)),
-                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[btn]]) if btn else None)
-    who = f"@{c.from_user.username}" if c.from_user.username else c.from_user.first_name
-    for admin in ADMIN_IDS:
-        try:
-            await bot.send_message(admin, f"🆕 Заказ #{order_id} (бот @{me.username})\n"
-                                          f"{db.tr(n['label'], 'ru')} · {n['price'] or '—'}\n"
-                                          f"Клиент: {who} (id <code>{c.from_user.id}</code>)", parse_mode="HTML")
-        except Exception:
-            pass
+    await c.message.answer(db.setting("promo_ask", u["lang"]))
+
+
+@router.callback_query(F.data.startswith("bonus:"))
+async def bonus(c: CallbackQuery) -> None:
+    u = u_of(c)
+    db.set_user(u["id"], use_bonus=0 if u["use_bonus"] else 1)
+    await c.answer()
+    if n := db.node(int(c.data[6:])):
+        await show(c, *screen(n, db.user(u["id"])))
+
+
+@router.callback_query(F.data.startswith("pay:"))
+async def pay(c: CallbackQuery) -> None:
+    _, method, node_id = c.data.split(":")
+    u, n = u_of(c), db.node(int(node_id))
+    if not n or n["kind"] != "tariff" or method not in shop.pay_methods():
+        await c.answer("Способ оплаты недоступен", show_alert=True)
+        return
+    me = await c.bot.me()
+    order = shop.create_order(c.bot, u, n, method, me.username)
+    lang = u["lang"]
+    if order["amount"] <= 0:  # всё покрыли бонусы
+        await c.answer()
+        await shop.mark_paid(c.bot, order["id"])
+        return
+    if method == "qr":
+        db.set_user(u["id"], mode=f"receipt:{order['id']}")
+        await c.answer()
+        text = db.setting("qr_text", lang).replace("{order}", str(order["id"])).replace("{rub}", shop.rub(order["amount"]))
+        qr = db.setting("qr_photo")
+        media = photo_input(c.bot, qr)
+        msg = await c.message.answer_photo(media, caption=text, parse_mode="HTML") if media else \
+            await c.message.answer(text, parse_mode="HTML")
+        remember_photo(c.bot, qr, msg)
+        return
+    try:
+        link = await shop.create_invoice(order)
+    except Exception as e:
+        db.ex("UPDATE orders SET status='expired' WHERE id=?", order["id"])
+        await c.answer("Не удалось создать счёт, попробуйте позже или напишите менеджеру", show_alert=True)
+        await shop.notify_admins(c.bot, f"⚠️ Ошибка счёта по заказу #{order['id']} ({method}): {html.escape(str(e))[:300]}")
+        return
+    await c.answer()
+    pay_word = "Оплатить" if lang == "ru" else "Pay"
+    await c.message.answer(db.setting("invoice_text", lang).replace("{order}", str(order["id"]))
+                           .replace("{amount}", f"{order['amount']:.2f}"), parse_mode="HTML",
+                           reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                               text=f"💎 {pay_word} {shop.usd(order['amount'])}", url=link)]]))

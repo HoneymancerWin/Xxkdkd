@@ -1,0 +1,219 @@
+"""Цены (акция, курс), заказы, оплата: Crypto Bot / xRocket (автоматически) и QR по СБП (чек проверяет менеджер)."""
+import asyncio
+import logging
+import os
+import time
+
+import httpx
+from aiogram import Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from . import db
+from .config import ADMIN_IDS
+
+log = logging.getLogger("shop")
+INVOICE_TTL = 3600
+
+
+# ---------- цены ----------
+
+def promo_percent() -> float:
+    return max(0.0, min(db.num("promo_percent"), 90.0))
+
+
+def usd(value: float) -> str:
+    return f"${value:,.2f}".replace(",", " ")
+
+
+def rub(value_usd: float) -> str:
+    return f"{round(value_usd * db.num('rate', 100)):,}".replace(",", " ")
+
+
+def sale_price(base: float) -> float:
+    return round(base * (1 - promo_percent() / 100), 2)
+
+
+def price_label(base: float) -> str:
+    """«🔥 $27.00 ≈ 2 700 ₽ (−10%)» при акции, иначе «$30.00 ≈ 3 000 ₽»."""
+    p = promo_percent()
+    price = sale_price(base)
+    text = f"{usd(price)} ≈ {rub(price)} ₽"
+    return f"🔥 {text} (−{p:g}%)" if p else text
+
+
+def promo_line(lang: str) -> str:
+    p = promo_percent()
+    if not p:
+        return ""
+    until = db.setting("promo_until").strip()
+    word = "Акция" if lang == "ru" else "Sale"
+    return f"🔥 {word} −{p:g}%" + (f" · {'до' if lang == 'ru' else 'until'} {until}" if until else "")
+
+
+def checkout(u: dict, n: dict) -> dict:
+    """Итог по товару для пользователя: акция → промокод → бонусы."""
+    price = sale_price(n["price"])
+    code = db.q1("SELECT * FROM promo_codes WHERE code=?", u["promo"]) if u["promo"] else None
+    if code:
+        price = round(price * (1 - code["percent"] / 100), 2)
+    bonus = round(min(u["bonus"], price), 2) if u["use_bonus"] else 0.0
+    return {"price": price, "code": code, "bonus": bonus, "amount": round(price - bonus, 2)}
+
+
+# ---------- платёжки ----------
+
+class PaymentError(Exception):
+    pass
+
+
+async def _json(resp: httpx.Response, name: str) -> dict:
+    try:
+        return resp.json()
+    except ValueError:
+        raise PaymentError(f"{name}: ошибка {resp.status_code}")
+
+
+class CryptoBot:
+    def __init__(self, token: str):
+        self.base = "https://pay.crypt.bot/api"
+        self.headers = {"Crypto-Pay-API-Token": token}
+
+    async def create(self, amount: float, description: str, payload: str) -> tuple[str, str]:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await _json(await c.post(f"{self.base}/createInvoice", headers=self.headers, json={
+                "currency_type": "fiat", "fiat": "USD", "amount": f"{amount:.2f}", "description": description[:1000],
+                "payload": payload, "expires_in": INVOICE_TTL}), "Crypto Bot")
+        if not r.get("ok"):
+            raise PaymentError(f"Crypto Bot: {r.get('error')}")
+        res = r["result"]
+        return str(res["invoice_id"]), res.get("bot_invoice_url") or res.get("pay_url")
+
+    async def statuses(self, ids: list[str]) -> dict[str, str]:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await _json(await c.get(f"{self.base}/getInvoices", headers=self.headers,
+                                        params={"invoice_ids": ",".join(ids)}), "Crypto Bot")
+        return {str(i["invoice_id"]): i["status"] for i in r.get("result", {}).get("items", [])}
+
+
+class XRocket:
+    def __init__(self, token: str):
+        self.base = "https://pay.api.xrocket.exchange/api/v1"
+        self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+    async def create(self, amount: float, description: str, payload: str) -> tuple[str, str]:
+        async with httpx.AsyncClient(timeout=20) as c:
+            resp = await c.post(f"{self.base}/invoices", headers=self.headers, json={
+                "priceAmount": f"{amount:.2f}", "priceCurrency": "USDT", "numPayments": 1,
+                "description": description[:500], "clientInvoiceId": payload, "expiresIn": INVOICE_TTL})
+        r = await _json(resp, "xRocket")
+        r = r["data"] if isinstance(r.get("data"), dict) else r
+        if resp.status_code >= 400 or "id" not in r:
+            raise PaymentError(f"xRocket {resp.status_code}: {r.get('detail') or r}"[:300])
+        links = r.get("links") or {}
+        return str(r["id"]), links.get("telegramBotLink") or links.get("webLink")
+
+    async def statuses(self, ids: list[str]) -> dict[str, str]:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await _json(await c.get(f"{self.base}/invoices", headers=self.headers,
+                                        params={"ids": ",".join(ids), "limit": 100}), "xRocket")
+        r = r["data"] if isinstance(r.get("data"), dict) else r
+        return {str(i["id"]): i["status"] for i in r.get("items", [])}
+
+
+PROVIDERS = {}
+if os.environ.get("CRYPTOBOT_TOKEN", "").strip():
+    PROVIDERS["cryptobot"] = CryptoBot(os.environ["CRYPTOBOT_TOKEN"].strip())
+if os.environ.get("XROCKET_TOKEN", "").strip():
+    PROVIDERS["xrocket"] = XRocket(os.environ["XROCKET_TOKEN"].strip())
+
+
+def pay_methods() -> list[str]:
+    return list(PROVIDERS) + (["qr"] if db.setting("qr_photo") else [])
+
+
+# ---------- заказы ----------
+
+def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str) -> dict:
+    c = checkout(u, n)
+    order_id = db.ex("INSERT INTO orders(user_id, node_id, title, base, amount, promo, bonus_used, method, bot_id, bot, "
+                     "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", u["id"], n["id"], db.tr(n["label"], "ru"),
+                     n["price"], c["amount"], c["code"]["code"] if c["code"] else "", c["bonus"], method, bot.id,
+                     f"@{me_username}", int(time.time())).lastrowid
+    return db.q1("SELECT * FROM orders WHERE id=?", order_id)
+
+
+async def create_invoice(order: dict) -> str:
+    prov = PROVIDERS[order["method"]]
+    ext_id, link = await prov.create(order["amount"], f"Заказ #{order['id']}: {order['title']}", str(order["id"]))
+    db.ex("UPDATE orders SET ext_id=?, link=? WHERE id=?", ext_id, link, order["id"])
+    return link
+
+
+def done_kb(order_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Отметить выполненным",
+                                                                       callback_data=f"od:done:{order_id}")]])
+
+
+async def notify_admins(bot: Bot, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    for admin in ADMIN_IDS:
+        try:
+            await bot.send_message(admin, text, reply_markup=kb, parse_mode="HTML")
+        except Exception as e:
+            log.warning("Не удалось уведомить админа %s: %s", admin, e)
+
+
+def who(user_id: int) -> str:
+    u = db.user(user_id)
+    if not u:
+        return str(user_id)
+    return (f"@{u['username']}" if u["username"] else (u["first_name"] or "")) + f" (id <code>{user_id}</code>)"
+
+
+async def mark_paid(bot: Bot, order_id: int) -> bool:
+    """Заказ оплачен: списываем бонусы и промокод, начисляем рефереру, уведомляем всех. Повторно не срабатывает."""
+    if not db.ex("UPDATE orders SET status='paid', paid_at=? WHERE id=? AND status IN ('pending','review')",
+                 int(time.time()), order_id).rowcount:
+        return False
+    o = db.q1("SELECT * FROM orders WHERE id=?", order_id)
+    u = db.user(o["user_id"])
+    if o["bonus_used"]:
+        db.ex("UPDATE users SET bonus=MAX(0, bonus-?), use_bonus=0 WHERE id=?", o["bonus_used"], u["id"])
+    if o["promo"]:
+        db.ex("UPDATE promo_codes SET uses=uses+1 WHERE code=?", o["promo"])
+        db.set_user(u["id"], promo="")
+    if u["referrer"]:
+        reward = round((o["amount"] + o["bonus_used"]) * db.num("ref_percent", 5) / 100, 2)
+        if reward > 0:
+            db.ex("UPDATE users SET bonus=bonus+? WHERE id=?", reward, u["referrer"])
+    lang = u["lang"] or "ru"
+    try:
+        await bot.send_message(u["id"], db.setting("paid_text", lang).replace("{order}", str(order_id)))
+    except Exception as e:
+        log.warning("Не удалось уведомить клиента %s: %s", u["id"], e)
+    await notify_admins(bot, f"💰 <b>Оплачен заказ #{order_id}</b> ({o['method']}, бот {o['bot']})\n"
+                             f"{o['title']} · {usd(o['amount'])}" + (f" + бонусы {usd(o['bonus_used'])}" if o["bonus_used"] else "")
+                             + (f" · промокод {o['promo']}" if o["promo"] else "") + f"\nКлиент: {who(u['id'])}",
+                        done_kb(order_id))
+    return True
+
+
+async def poll_loop(bots: dict[int, Bot]) -> None:
+    """Раз в 15 секунд проверяем неоплаченные счета Crypto Bot / xRocket."""
+    while True:
+        try:
+            pending = db.q("SELECT * FROM orders WHERE status='pending' AND ext_id!='' AND created_at>?",
+                           int(time.time()) - INVOICE_TTL * 3)
+            for name, prov in PROVIDERS.items():
+                orders = [o for o in pending if o["method"] == name]
+                if not orders:
+                    continue
+                statuses = await prov.statuses([o["ext_id"] for o in orders])
+                for o in orders:
+                    status = statuses.get(o["ext_id"])
+                    if status == "paid" and o["bot_id"] in bots:
+                        await mark_paid(bots[o["bot_id"]], o["id"])
+                    elif status in ("expired", "cancelled"):
+                        db.ex("UPDATE orders SET status='expired' WHERE id=? AND status='pending'", o["id"])
+        except Exception:
+            log.exception("Ошибка проверки оплат")
+        await asyncio.sleep(15)

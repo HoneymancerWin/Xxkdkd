@@ -1,47 +1,56 @@
-"""Админка в боте: /admin. Меню каталога (названия, тексты, фото, цены, кнопки) и тексты нижней панели."""
+"""Админка в боте: /admin. Меню каталога, тексты, цены и акция, промокоды, QR для оплаты, заказы, ответы в чат поддержки."""
 import html
 import re
+import uuid
 
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from . import db
-from .config import ADMIN_IDS
-from .ui import show
+from . import db, shop
+from .config import ADMIN_IDS, DATA
+from .ui import b, show
 
 router = Router()
 router.message.filter(F.from_user.id.in_(ADMIN_IDS))
 router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 
-KINDS = {"menu": "📁 Меню", "tariff": "💰 Тариф", "text": "📄 Текст", "all": "📋 Весь каталог",
-         "lang": "🌐 Смена языка", "manager": "💬 Менеджер"}
-SETTINGS = {
-    "btn_catalog": "Кнопка внизу: Каталог", "btn_orders": "Кнопка внизу: Мои заказы",
-    "btn_profile": "Кнопка внизу: Профиль", "btn_manager": "Кнопка внизу: Помощь менеджера",
-    "btn_back": "Кнопка «Назад»", "btn_buy": "Кнопка «Купить»", "welcome": "Приветствие (/start)",
-    "manager_text": "Текст «Помощь менеджера»", "manager_username": "Ник менеджера (@username)",
-    "buy_text": "Текст после покупки ({order} — номер)", "orders_empty": "Текст «нет заказов»",
+KINDS = {"menu": "📁 Меню", "tariff": "💰 Товар", "text": "📄 Текст", "all": "🛍 Весь каталог",
+         "lang": "🌐 Смена языка", "manager": "👨‍💼 Чат с менеджером"}
+TEXTS = {
+    "welcome": "Приветствие (/start)", "manager_text": "«Помощь менеджера» ({manager} — ник)",
+    "chat_start": "Начало чата с менеджером", "chat_end": "Конец чата", "pay_note": "Текст над кнопками оплаты",
+    "qr_text": "Оплата по QR ({order}, {rub})", "receipt_sent": "Чек получен", "paid_text": "Оплата получена ({order})",
+    "rejected_text": "Оплата отклонена ({order})", "orders_empty": "Нет заказов", "invoice_text": "Счёт создан",
+    "btn_catalog": "Кнопка: Каталог", "btn_orders": "Кнопка: Мои заказы", "btn_profile": "Кнопка: Профиль",
+    "btn_manager": "Кнопка: Помощь менеджера", "btn_back": "Кнопка: Назад", "btn_next": "Кнопка: Далее",
+    "btn_home": "Кнопка: В главное меню", "btn_sections": "Кнопка: Все разделы",
+    "btn_pay_cryptobot": "Кнопка: Crypto Bot", "btn_pay_xrocket": "Кнопка: xRocket", "btn_pay_qr": "Кнопка: QR",
+    "btn_write_manager": "Кнопка: Написать менеджеру", "btn_promo": "Кнопка: промокод", "btn_chat": "Кнопка: чат в боте",
+    "btn_end_chat": "Кнопка: Завершить диалог", "btn_share": "Кнопка: Поделиться",
+}
+NUMBERS = {
+    "promo_percent": "Акция, % скидки (0 — без акции)", "promo_until": "Акция до (текст, напр. 30.11 в 23:59)",
+    "rate": "Курс: рублей за $1", "ref_percent": "Рефералка, % бонусами", "manager_username": "Ник менеджера (@username)",
 }
 PROMPTS = {
     "label": "Пришлите новое название кнопки.",
     "text": "Пришлите новый текст. Форматирование (жирный, курсив, ссылки) сохранится.",
-    "photo": "Пришлите фото. Чтобы убрать фото — напишите «-».",
-    "url": "Пришлите ссылку (https://… или t.me/…). Кнопка будет сразу открывать её. Убрать — «-».",
-    "price": "Пришлите цену, например «1500 ₽». Убрать — «-».",
+    "photo": "Пришлите фото. «-» — без фото, «0» — как у раздела выше.",
+    "url": "Пришлите ссылку (https://… или t.me/…): кнопка будет сразу открывать её. Убрать — «-».",
+    "price": "Пришлите цену в долларах до скидки, например 30 или 112.5. Рубли посчитаются по курсу.",
     "new": "Пришлите название новой кнопки.",
-    "setting": "Пришлите новый текст.",
+    "setting": "Пришлите новое значение.",
+    "qr": "Пришлите картинку QR-кода для оплаты по СБП. «-» — отключить оплату по QR.",
+    "promo_add": "Пришлите промокод и скидку через пробел, например: SALE20 20",
 }
 
 
 class Input(StatesGroup):
     waiting = State()
-
-
-def b(text: str, data: str) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text=text, callback_data=data)
 
 
 def lang_of(user_id: int) -> str:
@@ -51,7 +60,8 @@ def lang_of(user_id: int) -> str:
 def home_kb(lang: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [b("🗂 Меню каталога", f"ad:n:{db.root()['id']}")],
-        [b("⚙️ Кнопки и тексты", "ad:settings")],
+        [b("💲 Цены, акция, рефералка", "ad:nums"), b("🏷 Промокоды", "ad:promos")],
+        [b("📝 Кнопки и тексты", "ad:texts"), b("📷 QR для оплаты", "ad:qr")],
         [b("📦 Заказы", "ad:orders")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
     ])
@@ -59,24 +69,24 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
 
 def node_view(n: dict, lang: str) -> tuple[str, InlineKeyboardMarkup]:
     kids = db.children(n["id"])
-    text_preview = html.escape(re.sub(r"<[^>]+>", "", db.tr(n["text"], lang))[:300]) or "—"
+    preview = html.escape(re.sub(r"<[^>]+>", "", db.tr(n["text"], lang))[:300]) or "—"
+    photo = {"": "как у раздела выше", "none": "нет"}.get(n["photo"], "своё")
     info = (f"<b>{html.escape(db.tr(n['label'], lang))}</b>   {KINDS.get(n['kind'], n['kind'])}\n"
-            f"Язык: {lang.upper()}\n\n<b>Текст:</b>\n{text_preview}\n\n"
-            f"Фото: {'есть' if n['photo'] else 'нет'} · Ссылка: {html.escape(n['url']) or 'нет'}"
-            + (f" · Цена: {html.escape(n['price']) or '—'}" if n["kind"] == "tariff" else "")
+            f"Язык: {lang.upper()}\n\n<b>Текст:</b>\n{preview}\n\nФото: {photo}"
+            + (f" · Ссылка: {html.escape(n['url'])}" if n["url"] else "")
+            + (f"\nЦена: {shop.usd(n['price'])} → {shop.price_label(n['price'])}" if n["kind"] == "tariff" else "")
             + (f"\nКнопок внутри: {len(kids)} · Колонок: {n['cols']}" if n["kind"] == "menu" else ""))
-    rows = [[b(f"{'📁' if k['kind'] == 'menu' else '▫️'} {db.tr(k['label'], lang)}", f"ad:n:{k['id']}")] for k in kids]
-    rows.append([b("✏️ Название", f"ad:label:{n['id']}"), b("📝 Текст", f"ad:text:{n['id']}")])
-    rows.append([b("🖼 Фото", f"ad:photo:{n['id']}"), b("🔗 Ссылка", f"ad:url:{n['id']}")])
+    kb = [[b(f"{'📁' if k['kind'] == 'menu' else '▫️'} {db.tr(k['label'], lang)}", f"ad:n:{k['id']}")] for k in kids]
+    kb.append([b("✏️ Название", f"ad:label:{n['id']}"), b("📝 Текст", f"ad:text:{n['id']}")])
+    kb.append([b("🖼 Фото", f"ad:photo:{n['id']}"), b("🔗 Ссылка", f"ad:url:{n['id']}")])
     if n["kind"] == "tariff":
-        rows.append([b("💰 Цена", f"ad:price:{n['id']}")])
+        kb.append([b("💲 Цена", f"ad:price:{n['id']}")])
     if n["kind"] == "menu":
-        rows.append([b("➕ Добавить кнопку", f"ad:add:{n['id']}"), b(f"Колонки: {n['cols']}", f"ad:cols:{n['id']}")])
+        kb.append([b("➕ Добавить кнопку", f"ad:add:{n['id']}"), b(f"Колонки: {n['cols']}", f"ad:cols:{n['id']}")])
     if n["parent_id"]:
-        rows.append([b("⬆️ Выше", f"ad:up:{n['id']}"), b("🗑 Удалить", f"ad:del:{n['id']}")])
-    rows.append([b("👁 Как у клиента", f"n:{n['id']}"),
-                 b("« Назад", f"ad:n:{n['parent_id']}" if n["parent_id"] else "ad:home")])
-    return info, InlineKeyboardMarkup(inline_keyboard=rows)
+        kb.append([b("⬆️ Выше", f"ad:up:{n['id']}"), b("🗑 Удалить", f"ad:del:{n['id']}")])
+    kb.append([b("👁 Как у клиента", f"n:{n['id']}"), b("« Назад", f"ad:n:{n['parent_id']}" if n["parent_id"] else "ad:home")])
+    return info, InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 async def edit(c: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
@@ -87,11 +97,20 @@ async def edit(c: CallbackQuery, text: str, kb: InlineKeyboardMarkup) -> None:
         await show(c, text, "", kb)
 
 
+async def ask(c: CallbackQuery, state: FSMContext, field: str, prompt: str, **data) -> None:
+    await state.set_state(Input.waiting)
+    await state.update_data(field=field, **data)
+    await c.answer()
+    await c.message.answer(prompt + "\nОтмена — /cancel", parse_mode="HTML")
+
+
+# ---------- главное ----------
+
 @router.message(Command("admin"))
 async def admin_home(m: Message, state: FSMContext) -> None:
     await state.clear()
     db.ensure_user(m.from_user)
-    await m.answer("<b>Админка</b>\n\nЗдесь меняются все кнопки, тексты, фото и цены. Отмена ввода — /cancel",
+    await m.answer("<b>Админка</b>\n\nЗдесь меняются все кнопки, тексты, фото, цены и оплата. Отмена ввода — /cancel",
                    reply_markup=home_kb(lang_of(m.from_user.id)), parse_mode="HTML")
 
 
@@ -111,10 +130,12 @@ async def cb_home(c: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "ad:lang")
 async def cb_lang(c: CallbackQuery) -> None:
     lang = "en" if lang_of(c.from_user.id) == "ru" else "ru"
-    db.set_lang(c.from_user.id, lang)
+    db.set_user(c.from_user.id, lang=lang)
     await c.answer(f"Теперь редактируете {lang.upper()}")
     await edit(c, "<b>Админка</b>", home_kb(lang))
 
+
+# ---------- меню каталога ----------
 
 @router.callback_query(F.data.startswith("ad:n:"))
 async def cb_node(c: CallbackQuery, state: FSMContext) -> None:
@@ -126,32 +147,25 @@ async def cb_node(c: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data.regexp(r"^ad:(label|text|photo|url|price):\d+$"))
-async def cb_ask(c: CallbackQuery, state: FSMContext) -> None:
+async def cb_ask_field(c: CallbackQuery, state: FSMContext) -> None:
     _, field, node_id = c.data.split(":")
-    await state.set_state(Input.waiting)
-    await state.update_data(field=field, node=int(node_id))
-    await c.answer()
-    await c.message.answer(PROMPTS[field] + "\nОтмена — /cancel")
+    await ask(c, state, field, PROMPTS[field], node=int(node_id))
 
 
 @router.callback_query(F.data.startswith("ad:add:"))
 async def cb_add(c: CallbackQuery) -> None:
     parent = int(c.data[7:])
     await c.answer()
-    rows = [[b(title, f"ad:new:{parent}:{kind}")] for kind, title in KINDS.items()]
-    rows.append([b("🔗 Кнопка-ссылка (текст пункта не нужен)", f"ad:new:{parent}:text")])
-    rows.append([b("« Назад", f"ad:n:{parent}")])
-    await edit(c, "Какую кнопку добавить?\n\n📁 Меню — внутри свои кнопки\n💰 Тариф — с ценой и кнопкой «Купить»\n"
-                  "📄 Текст — просто экран с текстом (или ссылка)", InlineKeyboardMarkup(inline_keyboard=rows))
+    kb = [[b(title, f"ad:new:{parent}:{kind}")] for kind, title in KINDS.items()]
+    kb.append([b("« Назад", f"ad:n:{parent}")])
+    await edit(c, "Какую кнопку добавить?\n\n📁 Меню — внутри свои кнопки\n💰 Товар — цена и оплата\n"
+                  "📄 Текст — экран с текстом (отзывы, ответы на вопросы) или ссылка", InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 @router.callback_query(F.data.startswith("ad:new:"))
 async def cb_new(c: CallbackQuery, state: FSMContext) -> None:
     _, _, parent, kind = c.data.split(":")
-    await state.set_state(Input.waiting)
-    await state.update_data(field="new", node=int(parent), kind=kind)
-    await c.answer()
-    await c.message.answer(PROMPTS["new"] + "\nОтмена — /cancel")
+    await ask(c, state, "new", PROMPTS["new"], node=int(parent), kind=kind)
 
 
 @router.callback_query(F.data.startswith("ad:cols:"))
@@ -173,64 +187,173 @@ async def cb_up(c: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("ad:del:"))
 async def cb_del(c: CallbackQuery) -> None:
     n = db.node(int(c.data[7:]))
-    await c.answer()
     kids = len(db.children(n["id"]))
+    await c.answer()
     await edit(c, f"Удалить «{html.escape(db.tr(n['label'], 'ru'))}»" + (f" и всё внутри ({kids})" if kids else "") + "?",
-               InlineKeyboardMarkup(inline_keyboard=[[b("🗑 Да, удалить", f"ad:delok:{n['id']}"),
-                                                      b("Отмена", f"ad:n:{n['id']}")]]))
+               InlineKeyboardMarkup(inline_keyboard=[[b("🗑 Да, удалить", f"ad:delok:{n['id']}"), b("Отмена", f"ad:n:{n['id']}")]]))
 
 
 @router.callback_query(F.data.startswith("ad:delok:"))
 async def cb_del_ok(c: CallbackQuery) -> None:
     n = db.node(int(c.data[9:]))
-    parent = n["parent_id"]
     db.delete_node(n["id"])
     await c.answer("Удалено")
-    await edit(c, *node_view(db.node(parent), lang_of(c.from_user.id)))
+    await edit(c, *node_view(db.node(n["parent_id"]), lang_of(c.from_user.id)))
 
 
-@router.callback_query(F.data == "ad:settings")
-async def cb_settings(c: CallbackQuery) -> None:
+# ---------- тексты, цифры, QR, промокоды ----------
+
+@router.callback_query(F.data == "ad:texts")
+async def cb_texts(c: CallbackQuery) -> None:
     lang = lang_of(c.from_user.id)
-    rows = [[b(f"{title}: {db.setting(key, lang)[:25] or '—'}", f"ad:set:{key}")] for key, title in SETTINGS.items()]
-    rows.append([b("« Назад", "ad:home")])
+    kb = [[b(title, f"ad:set:{key}")] for key, title in TEXTS.items()]
+    kb.append([b("« Назад", "ad:home")])
     await c.answer()
-    await edit(c, f"<b>Кнопки и тексты</b> (язык {lang.upper()})\nНажмите, чтобы изменить.",
-               InlineKeyboardMarkup(inline_keyboard=rows))
+    await edit(c, f"<b>Кнопки и тексты</b> (язык {lang.upper()})\nНажмите, чтобы посмотреть и изменить.",
+               InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@router.callback_query(F.data == "ad:nums")
+async def cb_nums(c: CallbackQuery) -> None:
+    kb = [[b(f"{title}: {db.setting(key) or '—'}", f"ad:set:{key}")] for key, title in NUMBERS.items()]
+    kb.append([b("« Назад", "ad:home")])
+    await c.answer()
+    await edit(c, f"<b>Цены, акция, рефералка</b>\nСейчас товары показываются так: «{shop.price_label(30)}» (для цены $30).",
+               InlineKeyboardMarkup(inline_keyboard=kb))
 
 
 @router.callback_query(F.data.startswith("ad:set:"))
 async def cb_set(c: CallbackQuery, state: FSMContext) -> None:
     key = c.data[7:]
-    await state.set_state(Input.waiting)
-    await state.update_data(field="setting", key=key)
-    await c.answer()
-    await c.message.answer(f"<b>{SETTINGS[key]}</b>\nСейчас: {html.escape(db.setting(key, lang_of(c.from_user.id))) or '—'}"
-                           f"\n\n{PROMPTS['setting']}\nОтмена — /cancel", parse_mode="HTML")
+    title = TEXTS.get(key) or NUMBERS.get(key, key)
+    current = html.escape(db.setting(key, lang_of(c.from_user.id))) or "—"
+    await ask(c, state, "setting", f"<b>{title}</b>\nСейчас:\n{current}\n\n{PROMPTS['setting']}", key=key)
 
+
+@router.callback_query(F.data == "ad:qr")
+async def cb_qr(c: CallbackQuery, state: FSMContext) -> None:
+    await ask(c, state, "qr", ("Оплата по QR сейчас: " + ("✅ включена" if db.setting("qr_photo") else "выключена")
+                               + "\n\n" + PROMPTS["qr"]))
+
+
+@router.callback_query(F.data == "ad:promos")
+async def cb_promos(c: CallbackQuery) -> None:
+    codes = db.q("SELECT * FROM promo_codes ORDER BY code")
+    kb = [[b(f"🗑 {p['code']} −{p['percent']:g}% (исп. {p['uses']})", f"ad:pdel:{p['code']}")] for p in codes]
+    kb.append([b("➕ Добавить промокод", "ad:padd")])
+    kb.append([b("« Назад", "ad:home")])
+    await c.answer()
+    await edit(c, "<b>Промокоды</b>\nНажмите на промокод, чтобы удалить.", InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@router.callback_query(F.data == "ad:padd")
+async def cb_padd(c: CallbackQuery, state: FSMContext) -> None:
+    await ask(c, state, "promo_add", PROMPTS["promo_add"])
+
+
+@router.callback_query(F.data.startswith("ad:pdel:"))
+async def cb_pdel(c: CallbackQuery) -> None:
+    db.ex("DELETE FROM promo_codes WHERE code=?", c.data[8:])
+    await cb_promos(c)
+
+
+# ---------- заказы и подтверждение оплаты по QR ----------
 
 @router.callback_query(F.data == "ad:orders")
 async def cb_orders(c: CallbackQuery) -> None:
-    orders = db.q("SELECT o.*, u.username, u.first_name FROM orders o LEFT JOIN users u ON u.id=o.user_id "
-                  "ORDER BY o.id DESC LIMIT 20")
-    lines = [f"#{o['id']} · {html.escape(o['title'])} · {html.escape(o['price'] or '—')} · "
-             f"{'@' + o['username'] if o['username'] else html.escape(o['first_name'] or '')} · {o['status']}"
-             + (f" · {o['bot']}" if o["bot"] else "")
-             for o in orders]
+    orders = db.q("SELECT * FROM orders WHERE status!='expired' ORDER BY id DESC LIMIT 15")
+    kb = [[b(f"#{o['id']} · {o['title'][:22]} · {shop.usd(o['amount'])} · {o['status']}", f"od:view:{o['id']}")]
+          for o in orders]
+    kb.append([b("« Назад", "ad:home")])
     await c.answer()
-    await edit(c, "<b>Последние заказы</b>\n\n" + ("\n".join(lines) or "Пока нет заказов."),
-               InlineKeyboardMarkup(inline_keyboard=[[b("« Назад", "ad:home")]]))
+    await edit(c, "<b>Последние заказы</b>" + ("" if orders else "\n\nПока нет заказов."),
+               InlineKeyboardMarkup(inline_keyboard=kb))
 
+
+@router.callback_query(F.data.startswith("od:view:"))
+async def cb_order(c: CallbackQuery) -> None:
+    o = db.q1("SELECT * FROM orders WHERE id=?", int(c.data[8:]))
+    await c.answer()
+    kb = [[b("✅ Оплачен", f"rc:ok:{o['id']}"), b("❌ Отменить", f"rc:no:{o['id']}")]] \
+        if o["status"] in ("pending", "review") else []
+    if o["status"] == "paid":
+        kb.append([b("✅ Выполнен", f"od:done:{o['id']}")])
+    kb.append([b("« К заказам", "ad:orders")])
+    await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {shop.usd(o['amount'])} ≈ {shop.rub(o['amount'])} ₽"
+                  + (f" · бонусами {shop.usd(o['bonus_used'])}" if o["bonus_used"] else "")
+                  + (f" · промокод {o['promo']}" if o["promo"] else "")
+                  + f"\nОплата: {o['method']} · Статус: {o['status']}\nБот: {o['bot']}\nКлиент: {shop.who(o['user_id'])}",
+               InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@router.callback_query(F.data.startswith("rc:"))
+async def cb_receipt(c: CallbackQuery) -> None:
+    _, action, order_id = c.data.split(":")
+    o = db.q1("SELECT * FROM orders WHERE id=?", int(order_id))
+    if action == "ok":
+        ok = await shop.mark_paid(c.bot, o["id"])
+        await c.answer("Оплата подтверждена" if ok else "Заказ уже обработан")
+    else:
+        db.ex("UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('pending','review')", o["id"])
+        await c.answer("Отклонено")
+        try:
+            await c.bot.send_message(o["user_id"], db.setting("rejected_text", db.user_lang(o["user_id"]))
+                                     .replace("{order}", str(o["id"])))
+        except Exception:
+            pass
+    await c.message.edit_reply_markup(reply_markup=None)
+
+
+@router.callback_query(F.data.startswith("od:done:"))
+async def cb_done(c: CallbackQuery) -> None:
+    db.ex("UPDATE orders SET status='done' WHERE id=?", int(c.data[8:]))
+    await c.answer("Отмечен выполненным")
+    await c.message.edit_reply_markup(reply_markup=None)
+
+
+# ---------- ввод значений ----------
 
 @router.message(Input.waiting)
 async def on_input(m: Message, state: FSMContext) -> None:
     data = await state.get_data()
     field, lang = data["field"], lang_of(m.from_user.id)
     value = (m.text or "").strip()
+    back_home = InlineKeyboardMarkup(inline_keyboard=[[b("« В админку", "ad:home")]])
     if field == "setting":
-        db.set_setting(data["key"], lang if data["key"] != "manager_username" else "ru", m.html_text if m.text else "")
+        key = data["key"]
+        if key in NUMBERS and key not in ("promo_until", "manager_username"):
+            try:
+                float(value.replace(",", "."))
+            except ValueError:
+                await m.answer("Нужно число.")
+                return
+        db.set_setting(key, "ru" if key in NUMBERS else lang, value if key in NUMBERS else m.html_text if m.text else "")
         await state.clear()
-        await m.answer("✅ Сохранено", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b("« К текстам", "ad:settings")]]))
+        await m.answer("✅ Сохранено", reply_markup=back_home)
+        return
+    if field == "qr":
+        if m.photo:
+            db.set_setting("qr_photo", "ru", await save_photo(m))
+            await m.answer("✅ QR сохранён, оплата по QR включена", reply_markup=back_home)
+        elif value == "-":
+            db.set_setting("qr_photo", "ru", "")
+            await m.answer("Оплата по QR выключена", reply_markup=back_home)
+        else:
+            await m.answer("Пришлите картинку или «-».")
+            return
+        await state.clear()
+        return
+    if field == "promo_add":
+        parts = value.upper().split()
+        try:
+            code, percent = parts[0], float(parts[1].replace(",", ".").rstrip("%"))
+        except (IndexError, ValueError):
+            await m.answer("Формат: КОД СКИДКА, например SALE20 20")
+            return
+        db.ex("INSERT OR REPLACE INTO promo_codes(code, percent) VALUES (?, ?)", code, percent)
+        await state.clear()
+        await m.answer(f"✅ Промокод {code} на −{percent:g}% добавлен",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b("« К промокодам", "ad:promos")]]))
         return
     n = db.node(data["node"])
     if field == "new":
@@ -244,11 +367,11 @@ async def on_input(m: Message, state: FSMContext) -> None:
         return
     if field == "photo":
         if m.photo:
-            db.ex("UPDATE nodes SET photo=? WHERE id=?", m.photo[-1].file_id, n["id"])
-        elif value == "-":
-            db.ex("UPDATE nodes SET photo='' WHERE id=?", n["id"])
+            db.ex("UPDATE nodes SET photo=? WHERE id=?", await save_photo(m), n["id"])
+        elif value in ("-", "0"):
+            db.ex("UPDATE nodes SET photo=? WHERE id=?", "none" if value == "-" else "", n["id"])
         else:
-            await m.answer("Пришлите фото или «-».")
+            await m.answer("Пришлите фото, «-» или «0».")
             return
     elif field == "label":
         if not value:
@@ -260,11 +383,42 @@ async def on_input(m: Message, state: FSMContext) -> None:
             await m.answer("Нужен текст.")
             return
         db.ex("UPDATE nodes SET text=? WHERE id=?", db.with_lang(n["text"], lang, m.html_text), n["id"])
-    elif field in ("url", "price"):
+    elif field == "price":
+        try:
+            price = float(value.replace(",", ".").replace("$", ""))
+        except ValueError:
+            await m.answer("Нужно число, например 30 или 112.5")
+            return
+        db.ex("UPDATE nodes SET price=? WHERE id=?", price, n["id"])
+    elif field == "url":
         new = "" if value == "-" else value
-        if field == "url" and new and not new.startswith("http"):
+        if new and not new.startswith("http"):
             new = "https://" + new.lstrip("/")
-        db.ex(f"UPDATE nodes SET {field}=? WHERE id=?", new, n["id"])
+        db.ex("UPDATE nodes SET url=? WHERE id=?", new, n["id"])
     await state.clear()
     info, kb = node_view(db.node(n["id"]), lang)
     await m.answer("✅ Сохранено\n\n" + info, reply_markup=kb, parse_mode="HTML")
+
+
+async def save_photo(m: Message) -> str:
+    """Фото — файлом на диск: file_id одного бота не работает в другом."""
+    folder = DATA / "photos"
+    folder.mkdir(exist_ok=True)
+    name = f"{uuid.uuid4().hex}.jpg"
+    await m.bot.download(m.photo[-1], destination=folder / name)
+    return f"file:{name}"
+
+
+# ---------- ответы клиентам в чате поддержки ----------
+
+@router.message(F.reply_to_message)
+async def reply_to_client(m: Message) -> None:
+    row = db.q1("SELECT user_id FROM support_map WHERE bot_id=? AND chat_id=? AND msg_id=?",
+                m.bot.id, m.chat.id, m.reply_to_message.message_id)
+    if not row:
+        raise SkipHandler  # обычный реплай — пусть обработает клиентская часть
+    try:
+        await m.bot.copy_message(row["user_id"], m.chat.id, m.message_id)
+        await m.answer("✅ Отправлено клиенту")
+    except Exception as e:
+        await m.answer(f"Не удалось отправить: {html.escape(str(e))[:200]}")

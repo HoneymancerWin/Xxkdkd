@@ -1,6 +1,6 @@
-"""База: дерево меню (кнопки, тексты, фото, тарифы), настройки, пользователи, заказы.
+"""База: дерево меню (кнопки, тексты, фото, цены), настройки, пользователи, заказы, промокоды.
 
-Все подписи и тексты хранятся по языкам: {"ru": "...", "en": "..."}. Если перевода нет — берётся русский.
+Подписи и тексты хранятся по языкам: {"ru": "...", "en": "..."}. Если перевода нет — берётся русский.
 """
 import json
 import sqlite3
@@ -18,33 +18,93 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, sort INTEGER DEFAULT 0,
   kind TEXT DEFAULT 'menu', label TEXT DEFAULT '{}', text TEXT DEFAULT '{}', photo TEXT DEFAULT '',
-  url TEXT DEFAULT '', price TEXT DEFAULT '', cols INTEGER DEFAULT 2);
+  url TEXT DEFAULT '', price REAL DEFAULT 0, cols INTEGER DEFAULT 1);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS users(
-  id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, lang TEXT DEFAULT 'ru', created_at INTEGER);
+  id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, lang TEXT DEFAULT 'ru', created_at INTEGER,
+  referrer INTEGER DEFAULT 0, bonus REAL DEFAULT 0, promo TEXT DEFAULT '', use_bonus INTEGER DEFAULT 0,
+  mode TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS orders(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, node_id INTEGER, title TEXT, price TEXT,
-  status TEXT DEFAULT 'new', created_at INTEGER, bot TEXT DEFAULT '');
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, node_id INTEGER, title TEXT, base REAL, amount REAL,
+  promo TEXT DEFAULT '', bonus_used REAL DEFAULT 0, method TEXT DEFAULT '', status TEXT DEFAULT 'pending',
+  ext_id TEXT DEFAULT '', link TEXT DEFAULT '', bot_id INTEGER DEFAULT 0, bot TEXT DEFAULT '',
+  created_at INTEGER, paid_at INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS promo_codes(code TEXT PRIMARY KEY, percent REAL, uses INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS support_map(
+  bot_id INTEGER, chat_id INTEGER, msg_id INTEGER, user_id INTEGER, PRIMARY KEY(bot_id, chat_id, msg_id));
 """
+
+L = lambda ru, en=None: {"ru": ru, "en": en or ru}
 
 # Тексты и подписи вне каталога. Меняются в боте: /admin → «Кнопки и тексты»
 DEFAULT_SETTINGS = {
-    "btn_catalog": {"ru": "🛍 Каталог", "en": "🛍 Catalog"},
-    "btn_orders": {"ru": "📦 Мои заказы", "en": "📦 My orders"},
-    "btn_profile": {"ru": "👤 Профиль", "en": "👤 Profile"},
-    "btn_manager": {"ru": "💬 Помощь менеджера", "en": "💬 Manager help"},
-    "btn_back": {"ru": "« Назад", "en": "« Back"},
-    "btn_buy": {"ru": "🛒 Купить", "en": "🛒 Buy"},
-    "welcome": {"ru": "Привет! 👋\nЗдесь можно купить подписки и аккаунты нейросетей.\n\nОткройте каталог кнопкой внизу.",
-                "en": "Hi! 👋\nHere you can buy AI subscriptions and accounts.\n\nOpen the catalog with the button below."},
-    "manager_text": {"ru": "Напишите нашему менеджеру — он ответит на любые вопросы 👇",
-                     "en": "Message our manager — they will answer any questions 👇"},
+    "btn_catalog": L("📦 Каталог", "📦 Catalog"),
+    "btn_orders": L("🛒 Мои заказы", "🛒 My orders"),
+    "btn_profile": L("👤 Профиль", "👤 Profile"),
+    "btn_manager": L("👨‍💼 Помощь менеджера", "👨‍💼 Manager help"),
+    "btn_back": L("◀️ Назад", "◀️ Back"),
+    "btn_next": L("Далее ▶️", "Next ▶️"),
+    "btn_home": L("⬅️ В главное меню", "⬅️ Main menu"),
+    "btn_sections": L("⬅️ Все разделы", "⬅️ All sections"),
+    "btn_pay_cryptobot": L("💎 Оплатить USDT · Crypto Bot", "💎 Pay USDT · Crypto Bot"),
+    "btn_pay_xrocket": L("🚀 Оплатить USDT · xRocket", "🚀 Pay USDT · xRocket"),
+    "btn_pay_qr": L("📷 Оплатить по QR (СБП)", "📷 Pay by QR (SBP)"),
+    "btn_write_manager": L("👨‍💼 Написать менеджеру", "👨‍💼 Message the manager"),
+    "btn_promo": L("🏷 Ввести промокод", "🏷 Enter promo code"),
+    "btn_bonus_on": L("🎁 Списать бонусы", "🎁 Use bonuses"),
+    "btn_bonus_off": L("🎁 Не списывать бонусы", "🎁 Don't use bonuses"),
+    "btn_chat": L("💬 Написать в боте", "💬 Chat in the bot"),
+    "btn_end_chat": L("✖️ Завершить диалог", "✖️ End chat"),
+    "btn_share": L("📤 Поделиться ссылкой", "📤 Share link"),
+    "btn_all_catalog": L("🛍 Весь каталог", "🛍 Full catalog"),
+    "welcome": L(
+        "👋 <b>Добро пожаловать в CLAUDE VERIFICATION!</b>\n\n"
+        "Помогаем с подписками и настройкой двух сервисов, а также предлагаем <b>готовые аккаунты</b>:\n\n"
+        "🟠 <b>Claude</b> — настройка вашего аккаунта, оформление PRO и MAX, Claude Team\n"
+        "🟢 <b>Codex</b> — подписки и тарифы Go, Plus, Pro, Business\n\n"
+        "✦ Готовые аккаунты\n✦ Настройка и консультации\n✦ Оформление и продление подписок\n\n"
+        "💎 Оплата: USDT (автоматически) или СБП по QR-коду\n👨‍💼 Менеджер на связи прямо в этом чате\n\n"
+        "Выберите раздел кнопками ниже ↓\n\n<i>Независимый сервис, не связан с Anthropic и OpenAI.</i>",
+        "👋 <b>Welcome to CLAUDE VERIFICATION!</b>\n\nWe help with subscriptions and setup for two services "
+        "and offer <b>ready accounts</b>.\n\n💎 Payment: USDT (automatic) or SBP QR code\n"
+        "👨‍💼 A manager is available right in this chat\n\nChoose a section below ↓\n\n"
+        "<i>Independent service, not affiliated with Anthropic or OpenAI.</i>"),
+    "manager_text": L("Здравствуйте!\n\nЕсли возникнут вопросы, обращайтесь {manager}",
+                      "Hello!\n\nIf you have any questions, contact {manager}"),
+    "chat_start": L("👨‍💼 <b>Чат с менеджером</b>\n\nНапишите ваш вопрос (можно текстом, фото или файлом) — "
+                    "менеджер ответит прямо здесь, в боте.\n\nЗавершить диалог — кнопка ниже.",
+                    "👨‍💼 <b>Chat with a manager</b>\n\nWrite your question (text, photo or file) — "
+                    "the manager will reply right here.\n\nEnd the chat with the button below."),
+    "chat_end": L("Диалог с менеджером завершён. Вернуться: «📦 Каталог».",
+                  "Chat with the manager ended. Back: «📦 Catalog»."),
+    "pay_note": L("❗️ Перед оплатой напишите менеджеру, чтобы уточнить детали заказа.\n\nСпособ оплаты 👇",
+                  "❗️ Before paying, message the manager to clarify the order details.\n\nPayment method 👇"),
+    "invoice_text": L("💎 Счёт на <b>${amount}</b> по заказу #{order} создан.\nОплатите по кнопке ниже — "
+                      "оплата определится автоматически.",
+                      "💎 Invoice for <b>${amount}</b> (order #{order}) created.\nPay with the button below — "
+                      "payment is detected automatically."),
+    "qr_text": L("📷 <b>Оплата по QR (СБП)</b>\n\nЗаказ #{order} · к оплате <b>{rub} ₽</b>\n\n"
+                 "Отсканируйте QR-код в приложении банка и оплатите.\nПосле оплаты <b>пришлите сюда скриншот чека</b> — "
+                 "менеджер проверит и подтвердит заказ.",
+                 "📷 <b>SBP QR payment</b>\n\nOrder #{order} · amount <b>{rub} ₽</b>\n\n"
+                 "Scan the QR code in your banking app and pay.\nThen <b>send a screenshot of the receipt here</b>."),
+    "receipt_sent": L("✅ Чек получен. Менеджер проверит оплату и подтвердит заказ.",
+                      "✅ Receipt received. The manager will check the payment and confirm the order."),
+    "paid_text": L("✅ Оплата получена! Заказ #{order} оплачен.\nМенеджер скоро свяжется с вами в этом чате.",
+                   "✅ Payment received! Order #{order} is paid.\nThe manager will contact you here soon."),
+    "rejected_text": L("❌ Оплата по заказу #{order} не подтверждена. Напишите менеджеру, если это ошибка.",
+                       "❌ Payment for order #{order} was not confirmed. Message the manager if this is a mistake."),
+    "orders_empty": L("Заказов пока нет. Загляните в «📦 Каталог» ✨", "No orders yet. Check out «📦 Catalog» ✨"),
+    "promo_ask": L("Пришлите промокод сообщением.", "Send the promo code as a message."),
+    "promo_ok": L("✅ Промокод {code} применён: −{percent}%", "✅ Promo code {code} applied: −{percent}%"),
+    "promo_bad": L("❌ Такого промокода нет.", "❌ Unknown promo code."),
+    "lang_choose": L("Выберите язык:", "Choose your language:"),
     "manager_username": {"ru": ""},
-    "buy_text": {"ru": "✅ Заказ #{order} оформлен!\nМенеджер скоро свяжется с вами, или напишите ему сами 👇",
-                 "en": "✅ Order #{order} placed!\nThe manager will contact you soon, or message them yourself 👇"},
-    "orders_empty": {"ru": "У вас пока нет заказов.", "en": "You have no orders yet."},
-    "lang_choose": {"ru": "Выберите язык:", "en": "Choose your language:"},
-    "all_text": {"ru": "Все товары:", "en": "All products:"},
+    "rate": {"ru": "100"},
+    "promo_percent": {"ru": "10"},
+    "promo_until": {"ru": ""},
+    "ref_percent": {"ru": "5"},
+    "qr_photo": {"ru": ""},
 }
 
 
@@ -62,7 +122,6 @@ def ex(sql: str, *args) -> sqlite3.Cursor:
 
 
 def tr(value: str | dict | None, lang: str) -> str:
-    """Текст на нужном языке, иначе русский."""
     d = value if isinstance(value, dict) else json.loads(value or "{}")
     return d.get(lang) or d.get("ru") or ""
 
@@ -86,9 +145,15 @@ def set_setting(key: str, lang: str, text: str) -> None:
 
 
 def setting_variants(key: str) -> set[str]:
-    """Все языковые варианты подписи — чтобы узнать нажатую кнопку нижнего меню."""
     row = q1("SELECT value FROM settings WHERE key=?", key)
     return {v for v in json.loads(row["value"] if row else "{}").values() if v}
+
+
+def num(key: str, default: float = 0) -> float:
+    try:
+        return float(setting(key).replace(",", ".").replace(" ", ""))
+    except ValueError:
+        return default
 
 
 # ---------- меню ----------
@@ -105,12 +170,12 @@ def children(node_id: int) -> list[dict]:
     return q("SELECT * FROM nodes WHERE parent_id=? ORDER BY sort, id", node_id)
 
 
-def add_node(parent_id: int | None, kind: str, label: dict, text: dict | None = None, **extra) -> int:
+def add_node(parent_id: int | None, kind: str, label: dict, text: dict | None = None,
+             price: float = 0, photo: str = "", cols: int = 1) -> int:
     sort = q1("SELECT COALESCE(MAX(sort), 0) + 1 AS s FROM nodes WHERE parent_id IS ?", parent_id)["s"]
-    cols = extra.pop("cols", 2)
-    return ex("INSERT INTO nodes(parent_id, sort, kind, label, text, price, url, cols) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-              parent_id, sort, kind, json.dumps(label, ensure_ascii=False),
-              json.dumps(text or {}, ensure_ascii=False), extra.get("price", ""), extra.get("url", ""), cols).lastrowid
+    return ex("INSERT INTO nodes(parent_id, sort, kind, label, text, price, photo, cols) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              parent_id, sort, kind, json.dumps(label, ensure_ascii=False), json.dumps(text or {}, ensure_ascii=False),
+              price, photo, cols).lastrowid
 
 
 def delete_node(node_id: int) -> None:
@@ -132,70 +197,127 @@ def move_up(node_id: int) -> None:
 
 
 def all_tariffs() -> list[dict]:
-    return q("SELECT * FROM nodes WHERE kind='tariff' ORDER BY parent_id, sort, id")
+    """Все товары в порядке меню (обход дерева)."""
+    out = []
+
+    def walk(node_id: int) -> None:
+        for c in children(node_id):
+            if c["kind"] == "tariff":
+                out.append(c)
+            walk(c["id"])
+    walk(root()["id"])
+    return out
+
+
+def inherited_photo(n: dict) -> str:
+    """Фото пункта; если нет — берём у ближайшего родителя (как картинка раздела Claude во всех его категориях)."""
+    while n:
+        if n["photo"]:
+            return "" if n["photo"] == "none" else n["photo"]
+        n = node(n["parent_id"]) if n["parent_id"] else None
+    return ""
 
 
 def seed() -> None:
-    """Стартовое меню. Дальше всё меняется в боте через /admin."""
-    cat = add_node(None, "menu", {"ru": "Каталог", "en": "Catalog"},
-                   {"ru": "🛍 <b>Каталог</b>\n\nПодписки и аккаунты нейросетей. Выберите сервис 👇",
-                    "en": "🛍 <b>Catalog</b>\n\nAI subscriptions and accounts. Choose a service 👇"})
-    claude = add_node(cat, "menu", {"ru": "Claude", "en": "Claude"},
-                      {"ru": "<b>Claude</b>\n\nВыберите категорию 👇", "en": "<b>Claude</b>\n\nChoose a category 👇"})
-    ready = add_node(claude, "menu", {"ru": "Готовые аккаунты", "en": "Ready accounts"},
-                     {"ru": "<b>Готовые аккаунты Claude</b>\n\nВыберите тариф 👇",
-                      "en": "<b>Ready Claude accounts</b>\n\nChoose a plan 👇"}, cols=1)
-    add_node(ready, "tariff", {"ru": "Тариф 1", "en": "Plan 1"},
-             {"ru": "<b>Тариф 1</b>\n\nОписание тарифа.", "en": "<b>Plan 1</b>\n\nPlan description."}, price="1000 ₽")
-    add_node(ready, "tariff", {"ru": "Тариф 2", "en": "Plan 2"},
-             {"ru": "<b>Тариф 2</b>\n\nОписание тарифа.", "en": "<b>Plan 2</b>\n\nPlan description."}, price="2000 ₽")
-    for ru, en in (("Настройка аккаунта", "Account setup"), ("Обучение", "Training"), ("Подписки", "Subscriptions")):
-        add_node(claude, "menu", {"ru": ru, "en": en}, {"ru": f"<b>{ru}</b>\n\nРаздел скоро будет заполнен.",
-                                                        "en": f"<b>{en}</b>\n\nComing soon."})
-    more = add_node(claude, "menu", {"ru": "Далее ➡️", "en": "Next ➡️"},
-                    {"ru": "<b>Claude</b>\n\nДругие категории 👇", "en": "<b>Claude</b>\n\nMore categories 👇"})
-    add_node(more, "menu", {"ru": "Услуги", "en": "Services"},
-             {"ru": "<b>Услуги</b>\n\nРаздел скоро будет заполнен.", "en": "<b>Services</b>\n\nComing soon."})
-    add_node(cat, "menu", {"ru": "Codex", "en": "Codex"},
-             {"ru": "<b>Codex</b>\n\nРаздел скоро будет заполнен.", "en": "<b>Codex</b>\n\nComing soon."})
-    add_node(cat, "all", {"ru": "📋 Весь каталог", "en": "📋 Full catalog"})
-    add_node(cat, "text", {"ru": "⭐️ Отзывы", "en": "⭐️ Reviews"},
-             {"ru": "<b>Отзывы</b>\n\nСкоро здесь будут отзывы наших клиентов.", "en": "<b>Reviews</b>\n\nComing soon."})
-    add_node(cat, "text", {"ru": "❓ Вопросы и гарантии", "en": "❓ FAQ & guarantees"},
-             {"ru": "<b>Вопросы и гарантии</b>\n\nРаздел скоро будет заполнен.",
-              "en": "<b>FAQ & guarantees</b>\n\nComing soon."})
-    add_node(cat, "lang", {"ru": "🌐 Поменять язык", "en": "🌐 Change language"})
-    add_node(cat, "manager", {"ru": "💬 Помощь менеджера", "en": "💬 Manager help"})
+    """Стартовое меню, перенесённое со старого бота. Дальше всё меняется в боте через /admin."""
+    def cat_text(title: str) -> dict:
+        return L(f"✦ <b>{title.upper()}</b>\n\nВыберите услугу:", f"✦ <b>{title.upper()}</b>\n\nChoose a service:")
+
+    root_id = add_node(None, "menu", L("Каталог", "Catalog"), L(
+        "✦ <b>CLAUDE × CODEX · подписки, аккаунты, настройка</b>\n\nВыберите направление: 🟠 Claude или 🟢 Codex. "
+        "Внутри — подписки, готовые аккаунты и помощь с настройкой.\n\n💎 Оплата: USDT или СБП · Поддержка менеджера",
+        "✦ <b>CLAUDE × CODEX · subscriptions, accounts, setup</b>\n\nChoose: 🟠 Claude or 🟢 Codex. Inside — "
+        "subscriptions, ready accounts and setup help.\n\n💎 Payment: USDT or SBP · Manager support"),
+        photo="asset:catalog.jpg")
+
+    claude = add_node(root_id, "menu", L("🟠 Claude"), L("🟠 <b>Claude</b>\n\nВыберите категорию:\n\nСтр. 1 / 2",
+                                                         "🟠 <b>Claude</b>\n\nChoose a category:\n\nPage 1 / 2"),
+                      photo="asset:claude.jpg")
+    ready = add_node(claude, "menu", L("✦ Готовые аккаунты", "✦ Ready accounts"), cat_text("Готовые аккаунты"))
+    add_node(ready, "tariff", L("Готовый аккаунт PRO", "Ready PRO account"), price=70)
+    add_node(ready, "tariff", L("Готовый аккаунт MAX", "Ready MAX account"), price=180)
+    add_node(claude, "menu", L("✦ Настройка аккаунта", "✦ Account setup"),
+             L("✦ <b>НАСТРОЙКА АККАУНТА</b>\n\nРаздел обновляется — напишите менеджеру, он подскажет.",
+               "✦ <b>ACCOUNT SETUP</b>\n\nThis section is being updated — message the manager."))
+    training = add_node(claude, "menu", L("✦ Обучение", "✦ Training"), cat_text("Обучение"))
+    for ru, en, price in (("Обучение работе с Claude", "Claude training", 60),
+                          ("Разбор и улучшение промптов", "Prompt review & improvement", 45)):
+        add_node(training, "tariff", L(ru, en), price=price)
+    subs = add_node(claude, "menu", L("✦ Подписки", "✦ Subscriptions"), cat_text("Подписки"))
+    for ru, en, price in (("Настройка аккаунта и PRO", "Account setup + PRO", 50),
+                          ("Настройка аккаунта и MAX", "Account setup + MAX", 165),
+                          ("Оформление PRO", "PRO subscription", 30), ("Оформление MAX", "MAX subscription", 125),
+                          ("Продление PRO", "PRO renewal", 30), ("Продление MAX", "MAX renewal", 125),
+                          ("Настройка Claude Team", "Claude Team setup", 60)):
+        add_node(subs, "tariff", L(ru, en), price=price)
+    page2 = add_node(claude, "menu", L("Далее ▶️", "Next ▶️"), L("🟠 <b>Claude</b>\n\nВыберите категорию:\n\nСтр. 2 / 2",
+                                                                 "🟠 <b>Claude</b>\n\nChoose a category:\n\nPage 2 / 2"))
+    services = add_node(page2, "menu", L("✦ Услуги", "✦ Services"), cat_text("Услуги"))
+    for ru, en, price in (("Помощь с API-ключом", "API key help", 35), ("Консультация по Claude", "Claude consultation", 25),
+                          ("Разбан", "Account unban help", 125)):
+        add_node(services, "tariff", L(ru, en), price=price)
+
+    codex = add_node(root_id, "menu", L("🟢 Codex"), L("🟢 <b>Codex</b>\n\nВыберите категорию:",
+                                                      "🟢 <b>Codex</b>\n\nChoose a category:"), photo="asset:codex.jpg")
+    codex_subs = add_node(codex, "menu", L("✦ Codex · Подписки", "✦ Codex · Subscriptions"), cat_text("Codex · подписки"))
+    for name, price in (("Codex · Go", 10), ("Codex · Plus", 23), ("Codex · Pro", 110), ("Codex · Pro ×2 лимиты", 210),
+                        ("Codex · Pro MAX", 510), ("Codex · Business Standard", 30), ("Codex · Business Premium", 125)):
+        add_node(codex_subs, "tariff", L(name), price=price)
+
+    add_node(root_id, "all", L("🛍 Весь каталог", "🛍 Full catalog"),
+             L("🛍 <b>Весь каталог</b>\n\nВыберите услугу:", "🛍 <b>Full catalog</b>\n\nChoose a service:"))
+    add_node(root_id, "text", L("⭐️ Отзывы", "⭐️ Reviews"),
+             L("⭐️ <b>Отзывы</b>\n\nЗдесь будут отзывы наших клиентов.", "⭐️ <b>Reviews</b>\n\nCustomer reviews."))
+    faq = add_node(root_id, "menu", L("❗️ Вопросы и гарантии", "❗️ FAQ & guarantees"),
+                   L("❗️ <b>Вопросы и гарантии</b>\n\nВыберите вопрос:", "❗️ <b>FAQ & guarantees</b>\n\nChoose a question:"))
+    for q_ru, a_ru in (
+        ("Как оформить заказ?", "Выберите услугу в каталоге и способ оплаты. При желании примените промокод или бонусы. "
+                                "Оплата в USDT определяется автоматически, по QR — после проверки чека менеджером."),
+        ("Как быстро выполняется услуга?", "После оплаты менеджер сразу получает уведомление и связывается с вами "
+                                           "в этом чате. Точные сроки зависят от услуги."),
+        ("Что если услугу нельзя выполнить?", "Напишите менеджеру («👨‍💼 Помощь менеджера»): вопросы отмены и возврата "
+                                              "решаются индивидуально с учётом статуса заказа."),
+        ("Как работают бонусы и промокоды?", "Бонусы начисляются за оплаченные заказы приглашённых друзей (ссылка "
+                                             "в «👤 Профиль») и списываются при оформлении. Промокод вводится на "
+                                             "экране оформления."),
+    ):
+        add_node(faq, "text", L(q_ru), L(f"❗️ <b>{q_ru}</b>\n\n{a_ru}"))
+    add_node(faq, "manager", L("👨‍💼 Помощь менеджера", "👨‍💼 Manager help"))
+    add_node(root_id, "lang", L("🌐 Change language"))
+    add_node(root_id, "manager", L("👨‍💼 Помощь менеджера", "👨‍💼 Manager help"))
 
 
 def init() -> None:
     conn.executescript(SCHEMA)
     for key, value in DEFAULT_SETTINGS.items():
         ex("INSERT OR IGNORE INTO settings VALUES (?, ?)", key, json.dumps(value, ensure_ascii=False))
-    if "bot" not in {r["name"] for r in q("PRAGMA table_info(orders)")}:
-        conn.execute("ALTER TABLE orders ADD COLUMN bot TEXT DEFAULT ''")
     if not q1("SELECT id FROM nodes LIMIT 1"):
         seed()
 
 
-# ---------- пользователи и заказы ----------
+# ---------- пользователи ----------
 
-def ensure_user(tg_user) -> dict:
-    ex("INSERT OR IGNORE INTO users(id, username, first_name, created_at) VALUES (?, ?, ?, ?)",
-       tg_user.id, tg_user.username or "", tg_user.first_name or "", int(time.time()))
-    ex("UPDATE users SET username=?, first_name=? WHERE id=?", tg_user.username or "", tg_user.first_name or "", tg_user.id)
-    return q1("SELECT * FROM users WHERE id=?", tg_user.id)
+def ensure_user(tg_user, referrer: int = 0) -> dict:
+    is_new = not q1("SELECT id FROM users WHERE id=?", tg_user.id)
+    if is_new:
+        ref = referrer if referrer and referrer != tg_user.id and q1("SELECT id FROM users WHERE id=?", referrer) else 0
+        ex("INSERT INTO users(id, username, first_name, created_at, referrer) VALUES (?, ?, ?, ?, ?)",
+           tg_user.id, tg_user.username or "", tg_user.first_name or "", int(time.time()), ref)
+    else:
+        ex("UPDATE users SET username=?, first_name=? WHERE id=?", tg_user.username or "", tg_user.first_name or "",
+           tg_user.id)
+    return user(tg_user.id)
+
+
+def user(user_id: int) -> dict | None:
+    return q1("SELECT * FROM users WHERE id=?", user_id)
 
 
 def user_lang(user_id: int) -> str:
-    row = q1("SELECT lang FROM users WHERE id=?", user_id)
+    row = user(user_id)
     return row["lang"] if row and row["lang"] in LANGS else "ru"
 
 
-def set_lang(user_id: int, lang: str) -> None:
-    ex("UPDATE users SET lang=? WHERE id=?", lang, user_id)
-
-
-def create_order(user_id: int, n: dict, bot: str = "") -> int:
-    return ex("INSERT INTO orders(user_id, node_id, title, price, created_at, bot) VALUES (?, ?, ?, ?, ?, ?)",
-              user_id, n["id"], tr(n["label"], "ru"), n["price"], int(time.time()), bot).lastrowid
+def set_user(user_id: int, **fields) -> None:
+    sets = ", ".join(f"{k}=?" for k in fields)
+    ex(f"UPDATE users SET {sets} WHERE id=?", *fields.values(), user_id)
