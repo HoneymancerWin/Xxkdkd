@@ -2,10 +2,10 @@
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-                           KeyboardButton, Message, ReplyKeyboardMarkup)
+                           KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
 
 from . import db, shop
-from .config import BASE, DATA
+from .config import BASE, DATA, WEB_APP_URL
 
 PAGE_SIZE = 8
 _file_ids: dict[tuple[int, str], str] = {}  # (бот, фото) → file_id: у каждого бота свои
@@ -42,11 +42,6 @@ def main_keyboard(lang: str) -> ReplyKeyboardMarkup:
                                resize_keyboard=True)
 
 
-def manager_url() -> str:
-    username = db.setting("manager_username").strip().lstrip("@").replace("https://t.me/", "")
-    return f"https://t.me/{username}" if username else ""
-
-
 def rows(buttons: list[InlineKeyboardButton], cols: int) -> list[list[InlineKeyboardButton]]:
     cols = max(1, cols)
     return [buttons[i:i + cols] for i in range(0, len(buttons), cols)]
@@ -71,7 +66,7 @@ def nav(n: dict, lang: str) -> list[list[InlineKeyboardButton]]:
     return [[b(db.setting("btn_back", lang), f"n:{parent['id']}")], [b(db.setting("btn_home", lang), f"n:{db.root()['id']}")]]
 
 
-def screen(n: dict, u: dict, page: int = 0) -> tuple[str, str, InlineKeyboardMarkup]:
+def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[str, str, InlineKeyboardMarkup]:
     lang = u["lang"] or "ru"
     text = db.tr(n["text"], lang) or f"<b>{db.tr(n['label'], lang)}</b>"
     kb: list[list[InlineKeyboardButton]] = []
@@ -85,11 +80,11 @@ def screen(n: dict, u: dict, page: int = 0) -> tuple[str, str, InlineKeyboardMar
             text += f"\n🎁 {'Бонусами' if lang == 'ru' else 'Bonuses'}: −{shop.usd(c['bonus'])}"
         if c["code"] or c["bonus"]:
             text += f"\n<b>{'Итого' if lang == 'ru' else 'Total'}: {shop.usd(c['amount'])} ≈ {shop.rub(c['amount'])} ₽</b>"
-        text += "\n\n" + db.setting("pay_note", lang)
-        kb += [[b(db.setting(f"btn_pay_{m}", lang), f"pay:{m}:{n['id']}")] for m in shop.pay_methods()]
-        url = manager_url()
-        kb.append([InlineKeyboardButton(text=db.setting("btn_write_manager", lang), url=url) if url
-                   else b(db.setting("btn_write_manager", lang), "chat")])
+        methods = shop.pay_methods()
+        if methods:
+            text += "\n\n" + db.setting("pay_note", lang)
+            kb += [[b(db.setting(f"btn_pay_{m}", lang), f"pay:{m}:{n['id']}")] for m in methods]
+        kb.append([b(db.setting("btn_write_manager", lang), "chat")])
         extra = [b(db.setting("btn_promo", lang), f"promo:{n['id']}")]
         if u["bonus"] > 0:
             extra.append(b(db.setting("btn_bonus_off" if u["use_bonus"] else "btn_bonus_on", lang) +
@@ -123,7 +118,24 @@ def screen(n: dict, u: dict, page: int = 0) -> tuple[str, str, InlineKeyboardMar
         kids = db.children(n["id"])
         if any(k["kind"] == "tariff" for k in kids) and (promo := shop.promo_line(lang)):
             text += f"\n\n{promo}"
-        kb += rows([child_button(c, lang) for c in kids], n["cols"])
+        if not n["parent_id"] and private and WEB_APP_URL:
+            title = "🛍 Открыть магазин" if lang == "ru" else "🛍 Open shop"
+            kb.append([InlineKeyboardButton(text=title, web_app=WebAppInfo(url=WEB_APP_URL))])
+        if n["parent_id"]:
+            kb += rows([child_button(c, lang) for c in kids], n["cols"])
+        else:
+            group = []
+            for child in kids:
+                button = child_button(child, lang)
+                if child["kind"] == "all":
+                    kb += rows(group, n["cols"])
+                    kb.append([button])
+                    group = []
+                else:
+                    group.append(button)
+            kb += rows(group, n["cols"])
+        if not n["parent_id"] and private:
+            kb.append([b(db.setting("btn_profile", lang), "profile"), b(db.setting("btn_orders", lang), "orders")])
     kb += nav(n, lang)
     return text, db.inherited_photo(n), InlineKeyboardMarkup(inline_keyboard=kb)
 

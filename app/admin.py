@@ -23,12 +23,13 @@ KINDS = {"menu": "📁 Меню", "tariff": "💰 Товар", "text": "📄 Т�
 TEXTS = {
     "welcome": "Приветствие (/start)", "manager_text": "«Помощь менеджера» ({manager} — ник)",
     "chat_start": "Начало чата с менеджером", "chat_end": "Конец чата", "pay_note": "Текст над кнопками оплаты",
-    "qr_text": "Оплата по QR ({order}, {rub})", "receipt_sent": "Чек получен", "paid_text": "Оплата получена ({order})",
-    "rejected_text": "Оплата отклонена ({order})", "orders_empty": "Нет заказов", "invoice_text": "Счёт создан",
+    "qr_text": "Оплата по QR ({order}, {rub})", "card_text": "Перевод по реквизитам ({order}, {rub}, {details})",
+    "receipt_sent": "Чек получен", "paid_text": "Оплата получена ({order})",
+    "rejected_text": "Оплата отклонена ({order})", "orders_empty": "Нет заказов",
     "btn_catalog": "Кнопка: Каталог", "btn_orders": "Кнопка: Мои заказы", "btn_profile": "Кнопка: Профиль",
     "btn_manager": "Кнопка: Помощь менеджера", "btn_back": "Кнопка: Назад", "btn_next": "Кнопка: Далее",
     "btn_home": "Кнопка: В главное меню", "btn_sections": "Кнопка: Все разделы",
-    "btn_pay_cryptobot": "Кнопка: Crypto Bot", "btn_pay_xrocket": "Кнопка: xRocket", "btn_pay_qr": "Кнопка: QR",
+    "btn_pay_card": "Кнопка: Получить реквизиты", "btn_pay_qr": "Кнопка: QR", "btn_receipt": "Кнопка: Отправить чек",
     "btn_write_manager": "Кнопка: Написать менеджеру", "btn_promo": "Кнопка: промокод", "btn_chat": "Кнопка: чат в боте",
     "btn_end_chat": "Кнопка: Завершить диалог", "btn_share": "Кнопка: Поделиться",
 }
@@ -62,6 +63,7 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
         [b("🗂 Меню каталога", f"ad:n:{db.root()['id']}")],
         [b("💲 Цены, акция, рефералка", "ad:nums"), b("🏷 Промокоды", "ad:promos")],
         [b("📝 Кнопки и тексты", "ad:texts"), b("📷 QR для оплаты", "ad:qr")],
+        [b("💳 Реквизиты для оплаты", "ad:card")],
         [b("📦 Заказы", "ad:orders")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
     ])
@@ -236,6 +238,13 @@ async def cb_qr(c: CallbackQuery, state: FSMContext) -> None:
                                + "\n\n" + PROMPTS["qr"]))
 
 
+@router.callback_query(F.data == "ad:card")
+async def cb_card(c: CallbackQuery, state: FSMContext) -> None:
+    status = "включена" if db.setting("card_details") else "выключена"
+    await ask(c, state, "card", f"Оплата по реквизитам {status}.\n\n"
+              "Пришлите реквизиты получателя для перевода одним сообщением. «-» — отключить способ оплаты.")
+
+
 @router.callback_query(F.data == "ad:promos")
 async def cb_promos(c: CallbackQuery) -> None:
     codes = db.q("SELECT * FROM promo_codes ORDER BY code")
@@ -279,7 +288,7 @@ async def cb_order(c: CallbackQuery) -> None:
     if o["status"] == "paid":
         kb.append([b("✅ Выполнен", f"od:done:{o['id']}")])
     kb.append([b("« К заказам", "ad:orders")])
-    await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {shop.usd(o['amount'])} ≈ {shop.rub(o['amount'])} ₽"
+    await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {shop.usd(o['amount'])} ≈ {shop.order_rub(o)} ₽"
                   + (f" · бонусами {shop.usd(o['bonus_used'])}" if o["bonus_used"] else "")
                   + (f" · промокод {o['promo']}" if o["promo"] else "")
                   + f"\nОплата: {o['method']} · Статус: {o['status']}\nБот: {o['bot']}\nКлиент: {shop.who(o['user_id'])}",
@@ -290,17 +299,25 @@ async def cb_order(c: CallbackQuery) -> None:
 async def cb_receipt(c: CallbackQuery) -> None:
     _, action, order_id = c.data.split(":")
     o = db.q1("SELECT * FROM orders WHERE id=?", int(order_id))
+    if not o:
+        await c.answer("Заказ не найден", show_alert=True)
+        return
     if action == "ok":
         ok = await shop.mark_paid(c.bot, o["id"])
         await c.answer("Оплата подтверждена" if ok else "Заказ уже обработан")
-    else:
-        db.ex("UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('pending','review')", o["id"])
+    elif action == "no":
+        if not db.ex("UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('pending','review')", o["id"]).rowcount:
+            await c.answer("Заказ уже обработан")
+            return
         await c.answer("Отклонено")
         try:
             await c.bot.send_message(o["user_id"], db.setting("rejected_text", db.user_lang(o["user_id"]))
                                      .replace("{order}", str(o["id"])))
         except Exception:
             pass
+    else:
+        await c.answer()
+        return
     await c.message.edit_reply_markup(reply_markup=None)
 
 
@@ -342,6 +359,15 @@ async def on_input(m: Message, state: FSMContext) -> None:
             await m.answer("Пришлите картинку или «-».")
             return
         await state.clear()
+        return
+    if field == "card":
+        if not value or len(value) > 2000:
+            await m.answer("Пришлите реквизиты текстом до 2000 символов или «-».")
+            return
+        db.set_setting("card_details", "ru", "" if value == "-" else value)
+        await state.clear()
+        await m.answer("Оплата по реквизитам выключена" if value == "-" else "✅ Реквизиты сохранены",
+                       reply_markup=back_home)
         return
     if field == "promo_add":
         parts = value.upper().split()

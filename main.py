@@ -3,9 +3,11 @@ import asyncio
 import logging
 
 from aiogram import Bot, Dispatcher
+from aiogram.types import MenuButtonWebApp, WebAppInfo
+from aiohttp import web
 
-from app import admin, db, shop, user
-from app.config import BOT_TOKENS
+from app import admin, db, miniapp, shop, user
+from app.config import BOT_TOKENS, WEB_APP_HOST, WEB_APP_PORT, WEB_APP_URL
 
 
 async def main() -> None:
@@ -15,11 +17,27 @@ async def main() -> None:
     dp = Dispatcher()
     dp.include_router(admin.router)  # раньше клиентского: админ вводит тексты и отвечает в чат поддержки
     dp.include_router(user.router)
-    checker = asyncio.create_task(shop.poll_loop({bot.id: bot for bot in bots}))
+    runner = None
+    checker = None
     try:
-        await dp.start_polling(*bots)  # при остановке сервиса возвращается сразу
+        if WEB_APP_URL:
+            if not WEB_APP_URL.startswith("https://"):
+                raise ValueError("WEB_APP_URL должен начинаться с https://")
+            runner = web.AppRunner(miniapp.make_app(bots))
+            await runner.setup()
+            await web.TCPSite(runner, WEB_APP_HOST, WEB_APP_PORT).start()
+            for bot in bots:
+                await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(
+                    text="Магазин", web_app=WebAppInfo(url=WEB_APP_URL)))
+        checker = asyncio.create_task(shop.poll_loop({bot.id: bot for bot in bots}))
+        await dp.start_polling(*bots, close_bot_session=False)
     finally:
-        checker.cancel()  # иначе проверка оплат держала процесс и перезапуск висел полторы минуты
+        if checker:
+            checker.cancel()
+            await asyncio.gather(checker, return_exceptions=True)
+        if runner:
+            await runner.cleanup()
+        await asyncio.gather(*(bot.session.close() for bot in bots))
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
-"""Цены (акция, курс), заказы, оплата: Crypto Bot / xRocket (автоматически) и QR по СБП (чек проверяет менеджер)."""
+"""Цены, заказы, банковская оплата и проверка ранее выставленных криптосчетов."""
 import asyncio
+import html
 import logging
 import os
 import time
@@ -27,6 +28,12 @@ def usd(value: float) -> str:
 
 def rub(value_usd: float) -> str:
     return f"{round(value_usd * db.num('rate', 100)):,}".replace(",", " ")
+
+
+def order_rub(order: dict) -> str:
+    if order["amount_rub"] is None:
+        return rub(order["amount"])
+    return f"{order['amount_rub']:,}".replace(",", " ")
 
 
 def sale_price(base: float) -> float:
@@ -78,16 +85,6 @@ class CryptoBot:
         self.base = "https://pay.crypt.bot/api"
         self.headers = {"Crypto-Pay-API-Token": token}
 
-    async def create(self, amount: float, description: str, payload: str) -> tuple[str, str]:
-        async with httpx.AsyncClient(timeout=20) as c:
-            r = await _json(await c.post(f"{self.base}/createInvoice", headers=self.headers, json={
-                "currency_type": "fiat", "fiat": "USD", "amount": f"{amount:.2f}", "description": description[:1000],
-                "payload": payload, "expires_in": INVOICE_TTL}), "Crypto Bot")
-        if not r.get("ok"):
-            raise PaymentError(f"Crypto Bot: {r.get('error')}")
-        res = r["result"]
-        return str(res["invoice_id"]), res.get("bot_invoice_url") or res.get("pay_url")
-
     async def statuses(self, ids: list[str]) -> dict[str, str]:
         async with httpx.AsyncClient(timeout=20) as c:
             r = await _json(await c.get(f"{self.base}/getInvoices", headers=self.headers,
@@ -99,18 +96,6 @@ class XRocket:
     def __init__(self, token: str):
         self.base = "https://pay.api.xrocket.exchange/api/v1"
         self.headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-
-    async def create(self, amount: float, description: str, payload: str) -> tuple[str, str]:
-        async with httpx.AsyncClient(timeout=20) as c:
-            resp = await c.post(f"{self.base}/invoices", headers=self.headers, json={
-                "priceAmount": f"{amount:.2f}", "priceCurrency": "USDT", "numPayments": 1,
-                "description": description[:500], "clientInvoiceId": payload, "expiresIn": INVOICE_TTL})
-        r = await _json(resp, "xRocket")
-        r = r["data"] if isinstance(r.get("data"), dict) else r
-        if resp.status_code >= 400 or "id" not in r:
-            raise PaymentError(f"xRocket {resp.status_code}: {r.get('detail') or r}"[:300])
-        links = r.get("links") or {}
-        return str(r["id"]), links.get("telegramBotLink") or links.get("webLink")
 
     @staticmethod
     def _items(r: dict) -> list[dict]:
@@ -150,26 +135,25 @@ if os.environ.get("XROCKET_TOKEN", "").strip():
     PROVIDERS["xrocket"] = XRocket(os.environ["XROCKET_TOKEN"].strip())
 
 
+MANUAL_METHODS = {"qr": "QR/СБП", "card": "Перевод по реквизитам"}
+
+
 def pay_methods() -> list[str]:
-    return list(PROVIDERS) + (["qr"] if db.setting("qr_photo") else [])
+    return [method for method, setting in (("qr", "qr_photo"), ("card", "card_details"))
+            if db.setting(setting).strip()]
 
 
 # ---------- заказы ----------
 
 def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str) -> dict:
     c = checkout(u, n)
+    amount_rub = round(c["amount"] * db.num("rate", 100))
     order_id = db.ex("INSERT INTO orders(user_id, node_id, title, base, amount, promo, bonus_used, method, bot_id, bot, "
-                     "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", u["id"], n["id"], db.tr(n["label"], "ru"),
+                     "created_at, amount_rub) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     u["id"], n["id"], db.tr(n["label"], "ru"),
                      n["price"], c["amount"], c["code"]["code"] if c["code"] else "", c["bonus"], method, bot.id,
-                     f"@{me_username}", int(time.time())).lastrowid
+                     f"@{me_username}", int(time.time()), amount_rub).lastrowid
     return db.q1("SELECT * FROM orders WHERE id=?", order_id)
-
-
-async def create_invoice(order: dict) -> str:
-    prov = PROVIDERS[order["method"]]
-    ext_id, link = await prov.create(order["amount"], f"Заказ #{order['id']}: {order['title']}", str(order["id"]))
-    db.ex("UPDATE orders SET ext_id=?, link=? WHERE id=?", ext_id, link, order["id"])
-    return link
 
 
 def done_kb(order_id: int) -> InlineKeyboardMarkup:
@@ -189,7 +173,8 @@ def who(user_id: int) -> str:
     u = db.user(user_id)
     if not u:
         return str(user_id)
-    return (f"@{u['username']}" if u["username"] else (u["first_name"] or "")) + f" (id <code>{user_id}</code>)"
+    name = f"@{u['username']}" if u["username"] else (u["first_name"] or "")
+    return f"{html.escape(name)} (id <code>{user_id}</code>)"
 
 
 async def mark_paid(bot: Bot, order_id: int) -> bool:

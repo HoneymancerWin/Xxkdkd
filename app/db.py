@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, node_id INTEGER, title TEXT, base REAL, amount REAL,
   promo TEXT DEFAULT '', bonus_used REAL DEFAULT 0, method TEXT DEFAULT '', status TEXT DEFAULT 'pending',
   ext_id TEXT DEFAULT '', link TEXT DEFAULT '', bot_id INTEGER DEFAULT 0, bot TEXT DEFAULT '',
-  created_at INTEGER, paid_at INTEGER DEFAULT 0);
+  created_at INTEGER, paid_at INTEGER DEFAULT 0, amount_rub INTEGER);
 CREATE TABLE IF NOT EXISTS promo_codes(code TEXT PRIMARY KEY, percent REAL, uses INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS support_map(
   bot_id INTEGER, chat_id INTEGER, msg_id INTEGER, user_id INTEGER, PRIMARY KEY(bot_id, chat_id, msg_id));
@@ -46,9 +46,9 @@ DEFAULT_SETTINGS = {
     "btn_next": L("Далее ▶️", "Next ▶️"),
     "btn_home": L("⬅️ В главное меню", "⬅️ Main menu"),
     "btn_sections": L("⬅️ Все разделы", "⬅️ All sections"),
-    "btn_pay_cryptobot": L("💎 Оплатить USDT · Crypto Bot", "💎 Pay USDT · Crypto Bot"),
-    "btn_pay_xrocket": L("🚀 Оплатить USDT · xRocket", "🚀 Pay USDT · xRocket"),
     "btn_pay_qr": L("📷 Оплатить по QR (СБП)", "📷 Pay by QR (SBP)"),
+    "btn_pay_card": L("💳 Получить реквизиты", "💳 Get bank details"),
+    "btn_receipt": L("🧾 Отправить чек", "🧾 Send receipt"),
     "btn_write_manager": L("👨‍💼 Написать менеджеру", "👨‍💼 Message the manager"),
     "btn_promo": L("🏷 Ввести промокод", "🏷 Enter promo code"),
     "btn_bonus_on": L("🎁 Списать бонусы", "🎁 Use bonuses"),
@@ -63,10 +63,10 @@ DEFAULT_SETTINGS = {
         "🟠 <b>Claude</b> — настройка вашего аккаунта, оформление PRO и MAX, Claude Team\n"
         "🟢 <b>Codex</b> — подписки и тарифы Go, Plus, Pro, Business\n\n"
         "✦ Готовые аккаунты\n✦ Настройка и консультации\n✦ Оформление и продление подписок\n\n"
-        "💎 Оплата: USDT (автоматически) или СБП по QR-коду\n👨‍💼 Менеджер на связи прямо в этом чате\n\n"
+        "💳 Оплата: по QR-коду или банковским реквизитам\n👨‍💼 Менеджер на связи прямо в этом чате\n\n"
         "Выберите раздел кнопками ниже ↓\n\n<i>Независимый сервис, не связан с Anthropic и OpenAI.</i>",
         "👋 <b>Welcome to CLAUDE VERIFICATION!</b>\n\nWe help with subscriptions and setup for two services "
-        "and offer <b>ready accounts</b>.\n\n💎 Payment: USDT (automatic) or SBP QR code\n"
+        "and offer <b>ready accounts</b>.\n\n💳 Payment: by QR code or bank transfer\n"
         "👨‍💼 A manager is available right in this chat\n\nChoose a section below ↓\n\n"
         "<i>Independent service, not affiliated with Anthropic or OpenAI.</i>"),
     "manager_text": L("Здравствуйте!\n\nЕсли возникнут вопросы, обращайтесь {manager}",
@@ -77,12 +77,16 @@ DEFAULT_SETTINGS = {
                     "the manager will reply right here.\n\nEnd the chat with the button below."),
     "chat_end": L("Диалог с менеджером завершён. Вернуться: «📦 Каталог».",
                   "Chat with the manager ended. Back: «📦 Catalog»."),
-    "pay_note": L("❗️ Перед оплатой напишите менеджеру, чтобы уточнить детали заказа.\n\nСпособ оплаты 👇",
-                  "❗️ Before paying, message the manager to clarify the order details.\n\nPayment method 👇"),
-    "invoice_text": L("💎 Счёт на <b>${amount}</b> по заказу #{order} создан.\nОплатите по кнопке ниже — "
-                      "оплата определится автоматически.",
-                      "💎 Invoice for <b>${amount}</b> (order #{order}) created.\nPay with the button below — "
-                      "payment is detected automatically."),
+    "pay_note": L("Выберите способ оплаты 👇", "Choose a payment method 👇"),
+    "card_text": L("💳 <b>Перевод по реквизитам</b>\n\nЗаказ #{order} · к оплате <b>{rub} ₽</b>\n\n{details}\n\n"
+                   "После перевода пришлите чек. Менеджер проверит оплату.",
+                   "💳 <b>Bank transfer</b>\n\nOrder #{order} · amount <b>{rub} ₽</b>\n\n{details}\n\n"
+                   "Send your receipt after the transfer. The manager will verify the payment."),
+    "receipt_ask": L("Пришлите чек по заказу #{order} фото или файлом.",
+                     "Send your receipt for order #{order} as a photo or file."),
+    "receipt_unavailable": L("Этот заказ больше не ожидает чек.", "This order is no longer waiting for a receipt."),
+    "receipt_retry": L("Не удалось передать чек менеджеру. Попробуйте ещё раз или напишите в поддержку.",
+                       "The receipt could not be sent to the manager. Try again or contact support."),
     "qr_text": L("📷 <b>Оплата по QR (СБП)</b>\n\nЗаказ #{order} · к оплате <b>{rub} ₽</b>\n\n"
                  "Отсканируйте QR-код в приложении банка и оплатите.\nПосле оплаты <b>пришлите сюда скриншот чека</b> — "
                  "менеджер проверит и подтвердит заказ.",
@@ -105,6 +109,7 @@ DEFAULT_SETTINGS = {
     "promo_until": {"ru": ""},
     "ref_percent": {"ru": "5"},
     "qr_photo": {"ru": ""},
+    "card_details": {"ru": ""},
 }
 
 
@@ -225,10 +230,10 @@ def seed() -> None:
 
     root_id = add_node(None, "menu", L("Каталог", "Catalog"), L(
         "✦ <b>CLAUDE × CODEX · подписки, аккаунты, настройка</b>\n\nВыберите направление: 🟠 Claude или 🟢 Codex. "
-        "Внутри — подписки, готовые аккаунты и помощь с настройкой.\n\n💎 Оплата: USDT или СБП · Поддержка менеджера",
+        "Внутри — подписки, готовые аккаунты и помощь с настройкой.\n\n💳 Оплата по QR или реквизитам · Поддержка менеджера",
         "✦ <b>CLAUDE × CODEX · subscriptions, accounts, setup</b>\n\nChoose: 🟠 Claude or 🟢 Codex. Inside — "
-        "subscriptions, ready accounts and setup help.\n\n💎 Payment: USDT or SBP · Manager support"),
-        photo="asset:catalog.jpg")
+        "subscriptions, ready accounts and setup help.\n\n💳 QR or bank transfer · Manager support"),
+        photo="asset:catalog.jpg", cols=2)
 
     claude = add_node(root_id, "menu", L("🟠 Claude"), L("🟠 <b>Claude</b>\n\nВыберите категорию:\n\nСтр. 1 / 2",
                                                          "🟠 <b>Claude</b>\n\nChoose a category:\n\nPage 1 / 2"),
@@ -272,7 +277,7 @@ def seed() -> None:
                    L("❗️ <b>Вопросы и гарантии</b>\n\nВыберите вопрос:", "❗️ <b>FAQ & guarantees</b>\n\nChoose a question:"))
     for q_ru, a_ru in (
         ("Как оформить заказ?", "Выберите услугу в каталоге и способ оплаты. При желании примените промокод или бонусы. "
-                                "Оплата в USDT определяется автоматически, по QR — после проверки чека менеджером."),
+                                "Оплатите по QR или реквизитам и отправьте чек на проверку менеджеру."),
         ("Как быстро выполняется услуга?", "После оплаты менеджер сразу получает уведомление и связывается с вами "
                                            "в этом чате. Точные сроки зависят от услуги."),
         ("Что если услугу нельзя выполнить?", "Напишите менеджеру («👨‍💼 Помощь менеджера»): вопросы отмены и возврата "
@@ -289,8 +294,28 @@ def seed() -> None:
 
 def init() -> None:
     conn.executescript(SCHEMA)
+    if "amount_rub" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
+        ex("ALTER TABLE orders ADD COLUMN amount_rub INTEGER")
     for key, value in DEFAULT_SETTINGS.items():
         ex("INSERT OR IGNORE INTO settings VALUES (?, ?)", key, json.dumps(value, ensure_ascii=False))
+    for lang, old in (
+        ("ru", "❗️ Перед оплатой напишите менеджеру, чтобы уточнить детали заказа.\n\nСпособ оплаты 👇"),
+        ("en", "❗️ Before paying, message the manager to clarify the order details.\n\nPayment method 👇"),
+    ):
+        if setting("pay_note", lang) == old:
+            set_setting("pay_note", lang, DEFAULT_SETTINGS["pay_note"][lang])
+    for old, new in (
+        ("💎 Оплата: USDT (автоматически) или СБП по QR-коду", "💳 Оплата: по QR-коду или банковским реквизитам"),
+        ("💎 Payment: USDT (automatic) or SBP QR code", "💳 Payment: by QR code or bank transfer"),
+    ):
+        ex("UPDATE settings SET value=replace(value, ?, ?) WHERE key='welcome' AND instr(value, ?) > 0", old, new, old)
+    for old, new in (
+        ("💎 Оплата: USDT или СБП", "💳 Оплата по QR или реквизитам"),
+        ("💎 Payment: USDT or SBP", "💳 QR or bank transfer"),
+        ("Оплата в USDT определяется автоматически, по QR — после проверки чека менеджером.",
+         "Оплатите по QR или реквизитам и отправьте чек на проверку менеджеру."),
+    ):
+        ex("UPDATE nodes SET text=replace(text, ?, ?) WHERE instr(text, ?) > 0", old, new, old)
     if not q1("SELECT id FROM nodes LIMIT 1"):
         seed()
 
