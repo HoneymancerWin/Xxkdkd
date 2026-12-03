@@ -11,9 +11,7 @@ const labels = {
   other: ["Другое", "Other"], search: ["Поиск по каталогу", "Search catalog"],
   support: ["Поддержка", "Support"], help: ["Помочь с выбором?", "Need help choosing?"],
   helpText: ["Менеджер поможет подобрать услугу", "Ask the manager which service fits"],
-  payment: ["Оплата", "Payment"], bank: ["QR или реквизиты", "QR or bank transfer"],
-  delivery: ["Выдача", "Delivery"], inChat: ["В чате", "In chat"],
-  guarantee: ["Гарантия", "Guarantee"], independent: ["Независимый сервис, не связан с Anthropic и OpenAI.",
+  independent: ["Независимый сервис, не связан с Anthropic и OpenAI.",
     "Independent service, unaffiliated with Anthropic and OpenAI."],
   reviews: ["Отзывы клиентов", "Customer reviews"], faq: ["Вопросы и ответы", "Questions and answers"],
   buy: ["Перейти к оплате в боте", "Continue to payment in the bot"],
@@ -86,18 +84,18 @@ function selectPage(next) {
 
 function renderPage() {
   const catalog = page === "catalog";
-  const title = field("page-title");
-  title.replaceChildren();
-  if (catalog) title.append(element("span", "status-dot"));
-  title.append(tr(page));
+  field("page-title").textContent = tr(page);
+  const winter = catalog && Boolean(shop.winter_caption);
+  field("page-heading").classList.toggle("winter", winter);
+  field("winter-caption").textContent = winter ? shop.winter_caption : "";
+  field("winter-caption").hidden = !winter;
   for (const section of pages) field(section).hidden = page !== section;
   field("search-toggle").style.visibility = catalog ? "visible" : "hidden";
   field("search-field").hidden = !catalog || !searchOpen;
 
-  const icons = {catalog: "▦", orders: "▤", profile: "♙"};
   field("navigation").replaceChildren(...pages.map(name => {
     const item = button("", () => selectPage(name));
-    const icon = element("span", "nav-icon", icons[name]);
+    const icon = element("span", `nav-icon nav-${name}`);
     icon.setAttribute("aria-hidden", "true");
     item.append(icon, element("span", "", tr(name)));
     if (name === page) item.setAttribute("aria-current", "page");
@@ -131,16 +129,11 @@ function renderCatalog() {
       category = name;
       renderCatalog();
     })));
-  const blocks = [["▰", tr("payment"), tr("bank")], ["▱", tr("delivery"), tr("inChat")],
-    ["◇", tr("guarantee"), tr("support")]];
-  field("shop-meta").replaceChildren(...blocks.map(([icon, title, caption]) => {
-    const item = element("div");
-    const symbol = element("span", "", icon);
-    symbol.setAttribute("aria-hidden", "true");
-    item.append(symbol, element("strong", "", title), element("small", "", caption));
-    return item;
-  }));
-  field("catalog-support").replaceChildren(element("strong", "", tr("help")), element("small", "", tr("helpText")));
+  const supportIcon = element("span", "icon headset");
+  supportIcon.setAttribute("aria-hidden", "true");
+  const supportText = element("span", "item-text");
+  supportText.append(element("strong", "", tr("help")), element("small", "", tr("helpText")));
+  field("catalog-support").replaceChildren(supportIcon, supportText);
   field("independent").textContent = tr("independent");
   renderProducts();
 }
@@ -157,13 +150,15 @@ function renderProducts() {
   }
   target.replaceChildren(...matches.map(item => {
     const row = button("", () => showProduct(item), "product");
-    const icon = element("span", `product-icon ${item.service}`, item.category === "accounts" ? "▣" : "✦");
+    const icon = element("span", `product-icon ${item.service}`, item.service === "codex" ? ">_" : "C");
     icon.setAttribute("aria-hidden", "true");
     const text = element("span", "item-text");
     text.append(element("strong", "", item.name), element("small", "", item.description || tr(item.category)));
     const prices = element("span", "prices");
     prices.append(element("strong", "", usd(item.usd)), element("small", "", `≈ ${item.rub} ₽`));
-    row.append(icon, text, prices);
+    const chevron = element("span", "chevron");
+    chevron.setAttribute("aria-hidden", "true");
+    row.append(icon, text, prices, chevron);
     return row;
   }));
 }
@@ -296,4 +291,6 @@ async function load() {
   }
 }
 
+if (telegram?.isVersionAtLeast?.("6.9")) telegram.setHeaderColor("#101214");
+if (telegram?.isVersionAtLeast?.("7.10")) telegram.setBottomBarColor("#15181a");
 load();

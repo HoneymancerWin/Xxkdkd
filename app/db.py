@@ -18,7 +18,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS nodes(
   id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER, sort INTEGER DEFAULT 0,
   kind TEXT DEFAULT 'menu', label TEXT DEFAULT '{}', text TEXT DEFAULT '{}', photo TEXT DEFAULT '',
-  url TEXT DEFAULT '', price REAL DEFAULT 0, cols INTEGER DEFAULT 1);
+  url TEXT DEFAULT '', price REAL DEFAULT 0, cols INTEGER DEFAULT 1, emoji_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, lang TEXT DEFAULT 'ru', created_at INTEGER,
@@ -294,6 +294,8 @@ def seed() -> None:
 
 def init() -> None:
     conn.executescript(SCHEMA)
+    if "emoji_id" not in {column["name"] for column in q("PRAGMA table_info(nodes)")}:
+        ex("ALTER TABLE nodes ADD COLUMN emoji_id TEXT NOT NULL DEFAULT ''")
     if "amount_rub" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
         ex("ALTER TABLE orders ADD COLUMN amount_rub INTEGER")
     for key, value in DEFAULT_SETTINGS.items():

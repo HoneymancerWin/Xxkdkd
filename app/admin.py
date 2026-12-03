@@ -12,7 +12,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from . import db, shop
 from .config import ADMIN_IDS, DATA
-from .ui import b, show
+from .ui import EMOJI_BUTTONS, b, show
 
 router = Router()
 router.message.filter(F.from_user.id.in_(ADMIN_IDS))
@@ -47,6 +47,7 @@ PROMPTS = {
     "setting": "Пришлите новое значение.",
     "qr": "Пришлите картинку QR-кода для оплаты по СБП. «-» — отключить оплату по QR.",
     "promo_add": "Пришлите промокод и скидку через пробел, например: SALE20 20",
+    "emoji": "Пришлите одно премиум-эмодзи из Telegram или его числовой ID. «-» — вернуть обычную кнопку.",
 }
 
 
@@ -64,6 +65,7 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
         [b("💲 Цены, акция, рефералка", "ad:nums"), b("🏷 Промокоды", "ad:promos")],
         [b("📝 Кнопки и тексты", "ad:texts"), b("📷 QR для оплаты", "ad:qr")],
         [b("💳 Реквизиты для оплаты", "ad:card")],
+        [b("✨ Премиум-эмодзи", "ad:emojis")],
         [b("📦 Заказы", "ad:orders")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
     ])
@@ -81,6 +83,8 @@ def node_view(n: dict, lang: str) -> tuple[str, InlineKeyboardMarkup]:
     kb = [[b(f"{'📁' if k['kind'] == 'menu' else '▫️'} {db.tr(k['label'], lang)}", f"ad:n:{k['id']}")] for k in kids]
     kb.append([b("✏️ Название", f"ad:label:{n['id']}"), b("📝 Текст", f"ad:text:{n['id']}")])
     kb.append([b("🖼 Фото", f"ad:photo:{n['id']}"), b("🔗 Ссылка", f"ad:url:{n['id']}")])
+    if n["parent_id"]:
+        kb.append([b("✨ Премиум-эмодзи" + (" ✓" if n["emoji_id"] else ""), f"ad:emoji:{n['id']}")])
     if n["kind"] == "tariff":
         kb.append([b("💲 Цена", f"ad:price:{n['id']}")])
     if n["kind"] == "menu":
@@ -148,10 +152,28 @@ async def cb_node(c: CallbackQuery, state: FSMContext) -> None:
         await edit(c, *node_view(n, lang_of(c.from_user.id)))
 
 
-@router.callback_query(F.data.regexp(r"^ad:(label|text|photo|url|price):\d+$"))
+@router.callback_query(F.data.regexp(r"^ad:(label|text|photo|url|price|emoji):\d+$"))
 async def cb_ask_field(c: CallbackQuery, state: FSMContext) -> None:
     _, field, node_id = c.data.split(":")
     await ask(c, state, field, PROMPTS[field], node=int(node_id))
+
+
+@router.callback_query(F.data == "ad:emojis")
+async def cb_emojis(c: CallbackQuery) -> None:
+    buttons = [[b(title + (" ✓" if db.setting(f"button_emoji_{key}") else ""), f"ad:icon:{key}")]
+               for key, title in EMOJI_BUTTONS.items()]
+    buttons.append([b("« Назад", "ad:home")])
+    await c.answer()
+    await edit(c, "<b>Премиум-эмодзи</b>\n\nВыберите кнопку.", InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.data.startswith("ad:icon:"))
+async def cb_icon(c: CallbackQuery, state: FSMContext) -> None:
+    key = c.data.removeprefix("ad:icon:")
+    if key not in EMOJI_BUTTONS:
+        await c.answer()
+        return
+    await ask(c, state, "emoji", PROMPTS["emoji"], key=key)
 
 
 @router.callback_query(F.data.startswith("ad:add:"))
@@ -336,6 +358,31 @@ async def on_input(m: Message, state: FSMContext) -> None:
     field, lang = data["field"], lang_of(m.from_user.id)
     value = (m.text or "").strip()
     back_home = InlineKeyboardMarkup(inline_keyboard=[[b("« В админку", "ad:home")]])
+    if field == "emoji":
+        ids = [e.custom_emoji_id for e in m.entities or [] if e.type == "custom_emoji" and e.custom_emoji_id]
+        if value == "-":
+            emoji_id = ""
+        elif len(ids) == 1:
+            emoji_id = ids[0]
+        elif re.fullmatch(r"[0-9]{1,20}", value):
+            emoji_id = value
+        else:
+            await m.answer(PROMPTS["emoji"])
+            return
+        if "node" in data:
+            node_id = data["node"]
+            if not db.ex("UPDATE nodes SET emoji_id=? WHERE id=? AND parent_id IS NOT NULL", emoji_id, node_id).rowcount:
+                await state.clear()
+                await m.answer("Кнопка не найдена.", reply_markup=back_home)
+                return
+            back = b("« К кнопке каталога", f"ad:n:{node_id}")
+        else:
+            db.set_setting(f"button_emoji_{data['key']}", "ru", emoji_id)
+            back = b("« К премиум-эмодзи", "ad:emojis")
+        await state.clear()
+        await m.answer("✅ Премиум-эмодзи сохранено" if emoji_id else "✅ Обычная кнопка восстановлена",
+                       reply_markup=InlineKeyboardMarkup(inline_keyboard=[[back]]))
+        return
     if field == "setting":
         key = data["key"]
         if key in NUMBERS and key not in ("promo_until", "manager_username"):

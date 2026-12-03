@@ -1,13 +1,20 @@
 """Экраны каталога: текст, фото и кнопки берутся из базы. Фото — файлы на диске, у каждого бота свой file_id."""
+import re
+
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                            KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
 
-from . import db, shop
+from . import db, season, shop
 from .config import BASE, DATA, WEB_APP_URL
 
 PAGE_SIZE = 8
+EMOJI_BUTTONS = {
+    "shop": "Открыть магазин", "profile": "Профиль", "orders": "Мои заказы",
+    "manager": "Написать менеджеру", "qr": "Оплатить по QR", "card": "Получить реквизиты",
+    "back": "Назад", "home": "В главное меню",
+}
 _file_ids: dict[tuple[int, str], str] = {}  # (бот, фото) → file_id: у каждого бота свои
 
 
@@ -36,6 +43,15 @@ def b(text: str, data: str) -> InlineKeyboardButton:
     return InlineKeyboardButton(text=text, callback_data=data)
 
 
+def icon_text(text: str, emoji_id: str) -> str:
+    return re.sub(r"^[^\w]+\s+", "", text) if emoji_id else text
+
+
+def configured_button(key: str, text: str, **action) -> InlineKeyboardButton:
+    emoji_id = db.setting(f"button_emoji_{key}")
+    return InlineKeyboardButton(text=icon_text(text, emoji_id), icon_custom_emoji_id=emoji_id or None, **action)
+
+
 def main_keyboard(lang: str) -> ReplyKeyboardMarkup:
     s = lambda key: KeyboardButton(text=db.setting(key, lang))
     return ReplyKeyboardMarkup(keyboard=[[s("btn_catalog"), s("btn_orders")], [s("btn_profile"), s("btn_manager")]],
@@ -47,13 +63,16 @@ def rows(buttons: list[InlineKeyboardButton], cols: int) -> list[list[InlineKeyb
     return [buttons[i:i + cols] for i in range(0, len(buttons), cols)]
 
 
-def child_button(child: dict, lang: str) -> InlineKeyboardButton:
+def child_button(child: dict, lang: str, *, primary: bool = False) -> InlineKeyboardButton:
     label = db.tr(child["label"], lang) or "…"
+    emoji_id = child["emoji_id"]
+    label = icon_text(label, emoji_id)
     if child["kind"] == "tariff":
-        return b(f"{label} · {shop.price_label(child['price'])}", f"n:{child['id']}")
-    if child["url"] and not db.children(child["id"]):
-        return InlineKeyboardButton(text=label, url=child["url"])
-    return b(label, f"n:{child['id']}")
+        label = f"{label} · {shop.price_label(child['price'])}"
+    action = ({"url": child["url"]} if child["kind"] != "tariff" and child["url"] and not db.children(child["id"])
+              else {"callback_data": f"n:{child['id']}"})
+    return InlineKeyboardButton(text=label, icon_custom_emoji_id=emoji_id or None,
+                                style="primary" if primary else None, **action)
 
 
 def nav(n: dict, lang: str) -> list[list[InlineKeyboardButton]]:
@@ -62,8 +81,9 @@ def nav(n: dict, lang: str) -> list[list[InlineKeyboardButton]]:
         return []
     parent = db.node(n["parent_id"])
     if not parent["parent_id"]:
-        return [[b(db.setting("btn_sections", lang), f"n:{parent['id']}")]]
-    return [[b(db.setting("btn_back", lang), f"n:{parent['id']}")], [b(db.setting("btn_home", lang), f"n:{db.root()['id']}")]]
+        return [[configured_button("back", db.setting("btn_sections", lang), callback_data=f"n:{parent['id']}")]]
+    return [[configured_button("back", db.setting("btn_back", lang), callback_data=f"n:{parent['id']}")],
+            [configured_button("home", db.setting("btn_home", lang), callback_data=f"n:{db.root()['id']}")]]
 
 
 def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[str, str, InlineKeyboardMarkup]:
@@ -83,8 +103,9 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
         methods = shop.pay_methods()
         if methods:
             text += "\n\n" + db.setting("pay_note", lang)
-            kb += [[b(db.setting(f"btn_pay_{m}", lang), f"pay:{m}:{n['id']}")] for m in methods]
-        kb.append([b(db.setting("btn_write_manager", lang), "chat")])
+            kb += [[configured_button(m, db.setting(f"btn_pay_{m}", lang), callback_data=f"pay:{m}:{n['id']}")]
+                   for m in methods]
+        kb.append([configured_button("manager", db.setting("btn_write_manager", lang), callback_data="chat")])
         extra = [b(db.setting("btn_promo", lang), f"promo:{n['id']}")]
         if u["bonus"] > 0:
             extra.append(b(db.setting("btn_bonus_off" if u["use_bonus"] else "btn_bonus_on", lang) +
@@ -101,12 +122,13 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
         kb += [[child_button(t, lang)] for t in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]]
         arrows = []
         if page > 0:
-            arrows.append(b(db.setting("btn_back", lang), f"all:{n['id']}:{page - 1}"))
+            arrows.append(configured_button("back", db.setting("btn_back", lang),
+                                            callback_data=f"all:{n['id']}:{page - 1}"))
         if page < pages - 1:
             arrows.append(b(db.setting("btn_next", lang), f"all:{n['id']}:{page + 1}"))
         if arrows:
             kb.append(arrows)
-        kb.append([b(db.setting("btn_home", lang), f"n:{db.root()['id']}")])
+        kb.append([configured_button("home", db.setting("btn_home", lang), callback_data=f"n:{db.root()['id']}")])
         return text, db.inherited_photo(n), InlineKeyboardMarkup(inline_keyboard=kb)
     elif n["kind"] == "lang":
         text = db.tr(n["text"], lang) or db.setting("lang_choose", lang)
@@ -116,17 +138,21 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
         kb.append([b(db.setting("btn_end_chat", lang), "endchat")])
     else:
         kids = db.children(n["id"])
+        winter = season.winter_caption(lang) if not n["parent_id"] else ""
+        if winter:
+            text += f"\n\n{winter}"
         if any(k["kind"] == "tariff" for k in kids) and (promo := shop.promo_line(lang)):
             text += f"\n\n{promo}"
         if not n["parent_id"] and private and WEB_APP_URL:
             title = "🛍 Открыть магазин" if lang == "ru" else "🛍 Open shop"
-            kb.append([InlineKeyboardButton(text=title, web_app=WebAppInfo(url=WEB_APP_URL))])
+            kb.append([configured_button("shop", title, web_app=WebAppInfo(url=WEB_APP_URL))])
         if n["parent_id"]:
             kb += rows([child_button(c, lang) for c in kids], n["cols"])
         else:
             group = []
             for child in kids:
-                button = child_button(child, lang)
+                brand = child["photo"] in ("asset:claude.jpg", "asset:codex.jpg")
+                button = child_button(child, lang, primary=bool(winter and brand))
                 if child["kind"] == "all":
                     kb += rows(group, n["cols"])
                     kb.append([button])
@@ -135,18 +161,35 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
                     group.append(button)
             kb += rows(group, n["cols"])
         if not n["parent_id"] and private:
-            kb.append([b(db.setting("btn_profile", lang), "profile"), b(db.setting("btn_orders", lang), "orders")])
+            kb.append([configured_button("profile", db.setting("btn_profile", lang), callback_data="profile"),
+                       configured_button("orders", db.setting("btn_orders", lang), callback_data="orders")])
     kb += nav(n, lang)
     return text, db.inherited_photo(n), InlineKeyboardMarkup(inline_keyboard=kb)
 
 
+async def apply_markup(action, kb: InlineKeyboardMarkup | None):
+    try:
+        return await action(kb)
+    except TelegramBadRequest as exc:
+        if not kb or not any(button.icon_custom_emoji_id for row in kb.inline_keyboard for button in row):
+            raise
+        if "not modified" in str(exc):
+            raise
+        plain = [[button.model_copy(update={"icon_custom_emoji_id": None}) for button in row]
+                 for row in kb.inline_keyboard]
+        return await action(InlineKeyboardMarkup(inline_keyboard=plain))
+
+
 async def send(bot: Bot, chat_id: int, text: str, photo: str, kb: InlineKeyboardMarkup | None) -> None:
-    media = photo_input(bot, photo) if photo else None
-    if media:
-        msg = await bot.send_photo(chat_id, media, caption=text[:1024], reply_markup=kb, parse_mode="HTML")
-        remember_photo(bot, photo, msg)
-    else:
-        await bot.send_message(chat_id, text, reply_markup=kb, parse_mode="HTML")
+    async def post(markup):
+        media = photo_input(bot, photo) if photo else None
+        if media:
+            msg = await bot.send_photo(chat_id, media, caption=text[:1024], reply_markup=markup, parse_mode="HTML")
+            remember_photo(bot, photo, msg)
+        else:
+            await bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+
+    await apply_markup(post, kb)
 
 
 async def show(target: Message | CallbackQuery, text: str, photo: str, kb: InlineKeyboardMarkup) -> None:
@@ -157,16 +200,22 @@ async def show(target: Message | CallbackQuery, text: str, photo: str, kb: Inlin
         return
     msg = target.message
     media = photo_input(bot, photo) if photo else None
-    try:
+    async def edit(markup):
         if media and msg.photo:
             new = await msg.edit_media(InputMediaPhoto(media=media, caption=text[:1024], parse_mode="HTML"),
-                                       reply_markup=kb)
+                                       reply_markup=markup)
             remember_photo(bot, photo, new)
         elif not media and not msg.photo:
-            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            await msg.edit_text(text, reply_markup=markup, parse_mode="HTML")
         else:
             await msg.delete()
-            await send(bot, msg.chat.id, text, photo, kb)
+            await send(bot, msg.chat.id, text, photo, markup)
+
+    try:
+        if bool(media) != bool(msg.photo):
+            await edit(kb)
+        else:
+            await apply_markup(edit, kb)
     except TelegramBadRequest as e:
         if "not modified" not in str(e):
             raise

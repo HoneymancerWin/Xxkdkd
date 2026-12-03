@@ -11,7 +11,7 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 from aiogram import Bot
 
-from . import db, shop
+from . import db, season, shop
 from .config import BASE
 
 WEB = BASE / "app" / "web"
@@ -126,6 +126,7 @@ def make_app(bots: list[Bot]) -> web.Application:
                 info["faq"] = [{"title": db.tr(child["label"], lang), "text": plain(db.tr(child["text"], lang))}
                                for child in db.children(node["id"]) if child["kind"] == "text"]
         return web.json_response({"items": catalog_items(lang), "lang": lang, "profile": profile, "info": info,
+                                  "winter_caption": season.winter_caption(lang),
                                   "orders": orders, "bot": bot_name, "payment_methods": shop.pay_methods()},
                                  headers={"Cache-Control": "private, no-store"})
 
