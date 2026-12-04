@@ -66,7 +66,7 @@ def checkout(u: dict, n: dict) -> dict:
     bonus = 0.0
     if u["use_bonus"]:
         held = db.q1("SELECT COALESCE(SUM(bonus_used), 0) AS total FROM orders WHERE user_id=? "
-                     "AND status IN ('pending', 'review')", u["id"])["total"]
+                     "AND status IN ('awaiting_details', 'pending', 'review')", u["id"])["total"]
         bonus = round(min(max(0, u["bonus"] - held), price), 2)
     return {"price": price, "code": code, "bonus": bonus, "amount": round(price - bonus, 2)}
 
@@ -152,11 +152,12 @@ def pay_methods() -> list[str]:
 def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str, request_id: str | None = None) -> dict:
     c = checkout(u, n)
     amount_rub = round(c["amount"] * db.num("rate", 100))
+    status = "awaiting_details" if request_id and c["amount"] > 0 else "pending"
     order_id = db.ex("INSERT INTO orders(user_id, node_id, title, base, amount, promo, bonus_used, method, bot_id, bot, "
-                     "created_at, amount_rub, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     "created_at, amount_rub, request_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      u["id"], n["id"], db.tr(n["label"], "ru"),
                      n["price"], c["amount"], c["code"]["code"] if c["code"] else "", c["bonus"], method, bot.id,
-                     f"@{me_username}", int(time.time()), amount_rub, request_id).lastrowid
+                     f"@{me_username}", int(time.time()), amount_rub, request_id, status).lastrowid
     return db.q1("SELECT * FROM orders WHERE id=?", order_id)
 
 
@@ -171,6 +172,21 @@ async def notify_admins(bot: Bot, text: str, kb: InlineKeyboardMarkup | None = N
             await bot.send_message(admin, text, reply_markup=kb, parse_mode="HTML")
         except Exception as e:
             log.warning("Не удалось уведомить админа %s: %s", admin, e)
+
+
+async def notify_payment_request(bot: Bot, order: dict) -> None:
+    order_id = order["id"]
+    method = MANUAL_METHODS[order["method"]]
+    label = "Выдать QR" if order["method"] == "qr" else "Выдать реквизиты"
+    await notify_admins(
+        bot, f"💳 <b>Заявка на оплату #{order_id}</b>\n\n"
+             f"{html.escape(order['title'])} · <b>{order_rub(order)} ₽</b>\n"
+             f"Способ: {method}\nКлиент: {who(order['user_id'])}",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=label, callback_data=f"od:issue:{order_id}"),
+            InlineKeyboardButton(text="Открыть заказ", callback_data=f"od:view:{order_id}"),
+        ]]),
+    )
 
 
 def who(user_id: int) -> str:

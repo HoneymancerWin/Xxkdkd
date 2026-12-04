@@ -15,7 +15,7 @@ from .ui import b, main_keyboard, photo_input, remember_photo, review_page, scre
 router = Router()
 log = logging.getLogger(__name__)
 STATUS = {"pending": "🕐 ожидает оплаты", "review": "🔎 проверка оплаты", "paid": "💳 оплачен", "done": "✅ выполнен",
-          "cancelled": "✖️ отменён", "expired": "⌛️ счёт истёк"}
+          "cancelled": "✖️ отменён", "expired": "⌛️ счёт истёк", "awaiting_details": "⌛️ ожидает выдачи"}
 
 
 def u_of(event) -> dict:
@@ -39,7 +39,7 @@ async def start(m: Message, command: CommandObject) -> None:
     if m.chat.type == ChatType.PRIVATE and ref.startswith("payment_") and ref[8:].isdigit() and len(ref[8:]) < 19:
         order = pending_transfer(int(ref[8:]), u["id"], m.bot.id)
         if order:
-            await transfer_instructions(m, u, order)
+            await show_transfer_instructions(m, u, order)
         else:
             await m.answer(db.setting("receipt_unavailable", u["lang"]))
         return
@@ -399,26 +399,32 @@ async def pay(c: CallbackQuery) -> None:
         await shop.mark_paid(c.bot, order["id"])
         return
     await c.answer()
-    await transfer_instructions(c.message, u, order)
+    await show_transfer_instructions(c.message, u, order)
 
 
-async def transfer_instructions(m: Message, u: dict, order: dict) -> None:
-    method, order_id, lang = order["method"], order["id"], u["lang"]
-    qr = db.setting("qr_photo") if method == "qr" else ""
-    media = photo_input(m.bot, qr) if qr else None
-    if method not in shop.pay_methods() or (method == "qr" and not media):
+async def show_transfer_instructions(m: Message, u: dict, order: dict) -> None:
+    if not await send_transfer_instructions(m.bot, u, order):
+        lang = u["lang"]
         text = "Способ оплаты недоступен. Напишите менеджеру." if lang == "ru" else "Payment method unavailable. Contact support."
         await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_write_manager", lang), "chat")]]))
-        return
+
+
+async def send_transfer_instructions(bot: Bot, u: dict, order: dict) -> bool:
+    method, order_id, lang = order["method"], order["id"], u["lang"]
+    details = order["payment_instructions"] or db.setting("qr_photo" if method == "qr" else "card_details")
+    media = photo_input(bot, details) if method == "qr" else None
+    if not details or (method == "qr" and not media):
+        return False
     text = db.setting(f"{method}_text", lang).replace("{order}", str(order_id)).replace("{rub}", shop.order_rub(order))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [b(db.setting("btn_receipt", lang), f"receipt:{order_id}")],
         [b(db.setting("btn_write_manager", lang), "chat")],
     ])
-    db.set_user(u["id"], mode=f"receipt:{order_id}")
     if method == "qr":
-        msg = await m.answer_photo(media, caption=text, parse_mode="HTML", reply_markup=keyboard)
-        remember_photo(m.bot, qr, msg)
+        msg = await bot.send_photo(u["id"], media, caption=text, parse_mode="HTML", reply_markup=keyboard)
+        remember_photo(bot, details, msg)
     else:
-        await m.answer(text.replace("{details}", html.escape(db.setting("card_details"))), parse_mode="HTML",
-                       reply_markup=keyboard)
+        await bot.send_message(u["id"], text.replace("{details}", html.escape(details)), parse_mode="HTML",
+                               reply_markup=keyboard)
+    db.set_user(u["id"], mode=f"receipt:{order_id}")
+    return True

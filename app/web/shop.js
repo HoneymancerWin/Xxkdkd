@@ -22,6 +22,9 @@ const labels = {
   nothing: ["Ничего не найдено.", "No results."], emptyOrders: ["У вас пока нет заказов.", "You have no orders yet."],
   emptyFilter: ["Здесь пока нет заказов.", "No orders in this category yet."],
   toCatalog: ["В каталог", "Browse catalog"], receipt: ["Отправить чек", "Send receipt"],
+  awaiting_details: ["Ожидает выдачи", "Awaiting payment details"],
+  waitingQr: ["Менеджер пришлёт QR-код в чат с ботом.", "A manager will send the QR code in the bot chat."],
+  waitingCard: ["Менеджер пришлёт реквизиты в чат с ботом.", "A manager will send the bank details in the bot chat."],
   pending: ["Ожидает оплаты", "Awaiting payment"], review: ["Проверка оплаты", "Under review"],
   paid: ["Оплачен", "Paid"], done: ["Выполнен", "Completed"], cancelled: ["Отменён", "Cancelled"],
   bonus: ["Бонусный баланс", "Bonus balance"], friends: ["Приглашено друзей", "Friends invited"],
@@ -36,8 +39,6 @@ const labels = {
   guaranteeSmall: ["Поддержка в чате", "Support in chat"], payment: ["Оплата", "Payment"],
   qr: ["СБП · рубли", "SBP · RUB"], card: ["Реквизиты", "Bank details"],
   qrTitle: ["Оплата по СБП", "Pay through SBP"], cardTitle: ["Перевод по реквизитам", "Bank transfer"],
-  qrText: ["Откройте QR-код в чате с ботом и отсканируйте его в приложении банка.", "Open the QR code in the bot chat and scan it in your banking app."],
-  cardText: ["Откройте реквизиты в чате с ботом и переведите указанную сумму.", "Open the bank details in the bot chat and transfer the amount shown."],
   confirmedBy: ["Подтверждает менеджер", "Confirmed by a manager"],
   confirmedText: ["После оплаты отправьте чек в чат с ботом. Менеджер проверит платёж.", "Send the receipt in the bot chat. A manager will verify your payment."],
   how: ["Как это проходит", "How it works"], contact: ["Связь", "Contact"], work: ["Выполнение", "Delivery"],
@@ -52,6 +53,7 @@ const labels = {
   placeQr: ["Оформить по СБП", "Place SBP order"], placeCard: ["Оформить перевод", "Place transfer order"],
   placing: ["Создаём заказ…", "Placing order…"], quoting: ["Считаем итог…", "Calculating total…"],
   orderError: ["Не удалось оформить заказ. Попробуйте ещё раз.", "Could not place the order. Try again."],
+  no_payment_admin: ["Для выдачи оплаты ещё не назначен администратор. Напишите в поддержку.", "No payment manager is configured yet. Contact support."],
   price_changed: ["Сумма изменилась. Проверьте итог.", "The amount changed. Check the new total."],
   active: ["Активные", "Active"], completed: ["Завершённые", "Completed"],
   orderCount: ["Всего заказов", "Total orders"], orderPaid: ["Оплачено", "Paid"],
@@ -356,7 +358,7 @@ function showProduct(item) {
 function paymentSteps(method) {
   if (!method) return element("p", "notice", tr("unavailable"));
   const steps = element("div", "panel method-steps");
-  for (const [title, text, glyph] of [[`${method}Title`, `${method}Text`, "card"], ["confirmedBy", "confirmedText", "shield"]]) {
+  for (const [title, text, glyph] of [[`${method}Title`, method === "qr" ? "waitingQr" : "waitingCard", "card"], ["confirmedBy", "confirmedText", "shield"]]) {
     const row = element("article");
     const details = element("div");
     details.append(element("strong", "", tr(title)), element("p", "muted", tr(text)));
@@ -564,6 +566,9 @@ function renderOrders() {
       element("p", "badge", `• ${tr(order.status)}${order.rub ? ` · ${order.rub} ₽` : ""}`));
     heading.append(icon("orders", true), details, element("strong", "", usd(order.usd)));
     card.append(heading);
+    if (order.status === "awaiting_details") {
+      card.append(element("p", "muted", tr(order.method === "qr" ? "waitingQr" : "waitingCard")));
+    }
     if (order.receipt) {
       const actions = element("div", "order-actions");
       actions.append(button(tr(order.method === "qr" ? "qrOpen" : "cardOpen"), () => botAction(`payment_${order.id}`), "secondary"),
@@ -627,16 +632,28 @@ function renderProfile() {
   target.replaceChildren(identity, stats, referral, links);
 }
 
-document.addEventListener("visibilitychange", async () => {
+let refreshing = false;
+async function refreshStorefront() {
+  if (refreshing) return;
   if (document.visibilityState !== "visible" || !shop.profile || field("details").open) return;
+  const orders = shop.orders;
+  refreshing = true;
   try {
     const updated = await requestApi("storefront");
-    shop = updated;
-    renderPage();
+    if (shop.orders === orders && !field("details").open) {
+      shop = updated;
+      renderPage();
+    }
   } catch {
     // Keep the last confirmed state while the connection is unavailable.
+  } finally {
+    refreshing = false;
   }
-});
+}
+document.addEventListener("visibilitychange", refreshStorefront);
+window.setInterval(() => {
+  if (page === "orders" && shop.orders.some(order => order.status === "awaiting_details")) refreshStorefront();
+}, 12000);
 field("dialog-close").addEventListener("click", goBack);
 field("details").addEventListener("cancel", event => {
   event.preventDefault();

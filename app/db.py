@@ -28,7 +28,8 @@ CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, node_id INTEGER, title TEXT, base REAL, amount REAL,
   promo TEXT DEFAULT '', bonus_used REAL DEFAULT 0, method TEXT DEFAULT '', status TEXT DEFAULT 'pending',
   ext_id TEXT DEFAULT '', link TEXT DEFAULT '', bot_id INTEGER DEFAULT 0, bot TEXT DEFAULT '',
-  created_at INTEGER, paid_at INTEGER DEFAULT 0, amount_rub INTEGER);
+  created_at INTEGER, paid_at INTEGER DEFAULT 0, amount_rub INTEGER,
+  payment_instructions TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS promo_codes(code TEXT PRIMARY KEY, percent REAL, uses INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS support_map(
   bot_id INTEGER, chat_id INTEGER, msg_id INTEGER, user_id INTEGER, PRIMARY KEY(bot_id, chat_id, msg_id));
@@ -304,6 +305,8 @@ def init() -> None:
         ex("ALTER TABLE orders ADD COLUMN amount_rub INTEGER")
     if "request_id" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
         ex("ALTER TABLE orders ADD COLUMN request_id TEXT")
+    if "payment_instructions" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
+        ex("ALTER TABLE orders ADD COLUMN payment_instructions TEXT NOT NULL DEFAULT ''")
     ex("CREATE UNIQUE INDEX IF NOT EXISTS order_request ON orders(bot_id, user_id, request_id)")
     for key, value in DEFAULT_SETTINGS.items():
         ex("INSERT OR IGNORE INTO settings VALUES (?, ?)", key, json.dumps(value, ensure_ascii=False))

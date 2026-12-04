@@ -1,20 +1,23 @@
 """Админка в боте: /admin. Меню каталога, тексты, цены и акция, промокоды, QR для оплаты, заказы, ответы в чат поддержки."""
 import html
+import logging
 import re
 import uuid
 
 from aiogram import F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from . import db, shop
+from . import db, shop, user
 from .config import ADMIN_IDS, DATA
-from .ui import EMOJI_BUTTONS, b, show
+from .ui import EMOJI_BUTTONS, b, photo_path, show
 
 router = Router()
+log = logging.getLogger(__name__)
 router.message.filter(F.from_user.id.in_(ADMIN_IDS))
 router.callback_query.filter(F.from_user.id.in_(ADMIN_IDS))
 
@@ -65,6 +68,7 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
         [b("💲 Цены, акция, рефералка", "ad:nums"), b("🏷 Промокоды", "ad:promos")],
         [b("📝 Кнопки и тексты", "ad:texts"), b("📷 QR для оплаты", "ad:qr")],
         [b("💳 Реквизиты для оплаты", "ad:card")],
+        [b("💳 Заявки на оплату", "ad:payment_requests")],
         [b("✨ Премиум-эмодзи", "ad:emojis")],
         [b("📦 Заказы", "ad:orders"), b("⭐️ Отзывы на проверке", "ad:feedback")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
@@ -301,20 +305,108 @@ async def cb_orders(c: CallbackQuery) -> None:
                InlineKeyboardMarkup(inline_keyboard=kb))
 
 
+@router.callback_query(F.data == "ad:payment_requests")
+async def payment_requests(c: CallbackQuery) -> None:
+    orders = db.q("SELECT * FROM orders WHERE status='awaiting_details' AND bot_id=? ORDER BY id LIMIT 15", c.bot.id)
+    kb = [[b(f"#{o['id']} · {o['title'][:22]} · {shop.order_rub(o)} ₽ · {shop.MANUAL_METHODS[o['method']]}",
+             f"od:view:{o['id']}")] for o in orders]
+    kb.append([b("« Назад", "ad:home")])
+    await c.answer()
+    await edit(c, "Заявки на оплату" if orders else "Нет заявок в ожидании выдачи.",
+               InlineKeyboardMarkup(inline_keyboard=kb))
+
+
 @router.callback_query(F.data.startswith("od:view:"))
 async def cb_order(c: CallbackQuery) -> None:
     o = db.q1("SELECT * FROM orders WHERE id=?", int(c.data[8:]))
+    if not o:
+        await c.answer("Заказ не найден", show_alert=True)
+        return
     await c.answer()
     kb = [[b("✅ Оплачен", f"rc:ok:{o['id']}"), b("❌ Отменить", f"rc:no:{o['id']}")]] \
         if o["status"] in ("pending", "review") else []
+    if o["status"] == "awaiting_details":
+        if o["bot_id"] == c.bot.id:
+            label = "Выдать QR" if o["method"] == "qr" else "Выдать реквизиты"
+            kb.append([b(label, f"od:issue:{o['id']}")])
+        kb.append([b("❌ Отменить заявку", f"rc:no:{o['id']}")])
+    if o["status"] == "pending" and o["bot_id"] == c.bot.id and o["payment_instructions"]:
+        kb.append([b("Повторить отправку", f"od:resend:{o['id']}")])
     if o["status"] == "paid":
         kb.append([b("✅ Выполнен", f"od:done:{o['id']}")])
     kb.append([b("« К заказам", "ad:orders")])
+    status = "ожидает выдачи" if o["status"] == "awaiting_details" else o["status"]
+    method = shop.MANUAL_METHODS.get(o["method"], o["method"])
     await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {shop.usd(o['amount'])} ≈ {shop.order_rub(o)} ₽"
                   + (f" · бонусами {shop.usd(o['bonus_used'])}" if o["bonus_used"] else "")
                   + (f" · промокод {o['promo']}" if o["promo"] else "")
-                  + f"\nОплата: {o['method']} · Статус: {o['status']}\nБот: {o['bot']}\nКлиент: {shop.who(o['user_id'])}",
+                  + f"\nОплата: {method} · Статус: {status}\nБот: {o['bot']}\nКлиент: {shop.who(o['user_id'])}",
                InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@router.callback_query(F.data.regexp(r"^od:issue:\d+$"), F.message.chat.type == "private")
+async def ask_for_payment_instructions(c: CallbackQuery, state: FSMContext) -> None:
+    order_id = int(c.data.split(":")[-1])
+    order = db.q1("SELECT * FROM orders WHERE id=? AND bot_id=? AND status='awaiting_details'", order_id, c.bot.id)
+    if not order:
+        await c.answer("Заявка уже обработана или принадлежит другому боту.", show_alert=True)
+        return
+    prompt = "Пришлите QR-код СБП как фото." if order["method"] == "qr" else "Пришлите реквизиты одним текстовым сообщением."
+    await ask(c, state, "order_payment", f"Заказ #{order_id} · {shop.order_rub(order)} ₽\n{prompt}", order_id=order_id)
+
+
+async def deliver_payment_instructions(m: Message, order: dict) -> None:
+    order_id = order["id"]
+    try:
+        sent = await user.send_transfer_instructions(m.bot, db.user(order["user_id"]), order)
+    except (TelegramAPIError, OSError):
+        log.warning("Не удалось отправить платёжные данные по заказу #%s", order_id)
+        sent = False
+    text = (f"✅ Платёжные данные по заказу #{order_id} отправлены клиенту." if sent else
+            f"Платёжные данные сохранены для заказа #{order_id}. Клиент может открыть их из вкладки «Заказы».")
+    await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b("К заказу", f"od:view:{order_id}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^od:resend:\d+$"), F.message.chat.type == "private")
+async def resend_payment_instructions(c: CallbackQuery) -> None:
+    order = db.q1("SELECT * FROM orders WHERE id=? AND bot_id=? AND status='pending' AND payment_instructions!=''",
+                 int(c.data.split(":")[-1]), c.bot.id)
+    if not order:
+        await c.answer("Заказ уже обработан или принадлежит другому боту.", show_alert=True)
+        return
+    await c.answer()
+    await deliver_payment_instructions(c.message, order)
+
+
+async def save_order_payment(m: Message, state: FSMContext, order_id: int) -> None:
+    order = db.q1("SELECT * FROM orders WHERE id=? AND bot_id=? AND status='awaiting_details'", order_id, m.bot.id)
+    if not order:
+        await state.clear()
+        await m.answer("Заявка уже обработана или принадлежит другому боту.")
+        return
+    is_qr = order["method"] == "qr"
+    if is_qr:
+        if not m.photo:
+            await m.answer("Пришлите QR-код как фото.")
+            return
+        details = await save_photo(m)
+    else:
+        details = (m.text or "").strip()
+        if not 1 <= len(details) <= 2000 or details == "-":
+            await m.answer("Пришлите реквизиты текстом до 2000 символов.")
+            return
+    saved = db.ex("UPDATE orders SET status='pending', payment_instructions=? WHERE id=? AND status='awaiting_details'",
+                  details, order_id).rowcount
+    if not saved:
+        if is_qr:
+            photo_path(details).unlink(missing_ok=True)
+        await state.clear()
+        await m.answer("Заявка уже обработана.")
+        return
+    await state.clear()
+    order = db.q1("SELECT * FROM orders WHERE id=?", order_id)
+    if order["status"] == "pending":
+        await deliver_payment_instructions(m, order)
 
 
 @router.callback_query(F.data.startswith("rc:"))
@@ -328,7 +420,8 @@ async def cb_receipt(c: CallbackQuery) -> None:
         ok = await shop.mark_paid(c.bot, o["id"])
         await c.answer("Оплата подтверждена" if ok else "Заказ уже обработан")
     elif action == "no":
-        if not db.ex("UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('pending','review')", o["id"]).rowcount:
+        if not db.ex("UPDATE orders SET status='cancelled' WHERE id=? AND status IN ('awaiting_details','pending','review')",
+                     o["id"]).rowcount:
             await c.answer("Заказ уже обработан")
             return
         await c.answer("Отклонено")
@@ -389,6 +482,9 @@ async def on_input(m: Message, state: FSMContext) -> None:
     field, lang = data["field"], lang_of(m.from_user.id)
     value = (m.text or "").strip()
     back_home = InlineKeyboardMarkup(inline_keyboard=[[b("« В админку", "ad:home")]])
+    if field == "order_payment":
+        await save_order_payment(m, state, data["order_id"])
+        return
     if field == "emoji":
         ids = [e.custom_emoji_id for e in m.entities or [] if e.type == "custom_emoji" and e.custom_emoji_id]
         if value == "-":

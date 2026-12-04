@@ -12,9 +12,8 @@ from aiohttp import web
 from aiogram import Bot
 
 from . import db, reviews, season, shop
-from .config import BASE
+from .config import ADMIN_IDS, BASE
 from .descriptions import DESCRIPTIONS
-from .ui import photo_path
 
 WEB = BASE / "app" / "web"
 INIT_DATA_TTL = 3600
@@ -137,7 +136,6 @@ def make_app(bots: list[Bot]) -> web.Application:
             totals = {"count": len(orders), "paid": sum(order["usd"] for order in orders
                                                       if order["status"] in ("paid", "done"))}
         info = {"reviews": reviews.published()}
-        methods = [method for method in shop.pay_methods() if method != "qr" or valid_qr()]
         for node in db.children(db.root()["id"]):
             name = db.tr(node["label"], "ru").casefold()
             if "отзыв" in name:
@@ -156,7 +154,7 @@ def make_app(bots: list[Bot]) -> web.Application:
         return web.json_response({"items": catalog_items(lang), "lang": lang, "profile": profile, "info": info,
                                   "winter_caption": season.winter_caption(lang),
                                   "orders": orders, "totals": totals, "bot": bot_name,
-                                  "payment_methods": methods},
+                                  "payment_methods": list(shop.MANUAL_METHODS)},
                                  headers={"Cache-Control": "private, no-store"})
 
     async def checkout(request: web.Request) -> web.Response:
@@ -183,8 +181,7 @@ def make_app(bots: list[Bot]) -> web.Application:
                                  bot.id, user["id"], key):
                 return web.json_response(serialize_order(existing, bot.id), headers=headers)
         node = db.node(node_id)
-        if (not node or node["kind"] != "tariff" or method not in shop.pay_methods()
-                or (method == "qr" and not valid_qr())):
+        if not node or node["kind"] != "tariff" or method not in shop.MANUAL_METHODS:
             return web.json_response({"error": "unavailable"}, status=409, headers=headers)
         user = db.user(user["id"])
         offer = {**user, "promo": promo.strip().upper(), "use_bonus": use_bonus}
@@ -198,15 +195,15 @@ def make_app(bots: list[Bot]) -> web.Application:
             return web.json_response(total, headers=headers)
         if data.get("expected") != total:
             return web.json_response({"error": "price_changed", "quote": total}, status=409, headers=headers)
+        if quote["amount"] > 0 and not ADMIN_IDS:
+            return web.json_response({"error": "no_payment_admin"}, status=503, headers=headers)
         order = shop.create_order(bot, offer, node, method, username, request_id=key)
-        if order["amount"] <= 0:
+        if order["status"] == "awaiting_details":
+            await shop.notify_payment_request(bot, order)
+        else:
             await shop.mark_paid(bot, order["id"])
-            order = db.q1("SELECT * FROM orders WHERE id=?", order["id"])
+        order = db.q1("SELECT * FROM orders WHERE id=?", order["id"])
         return web.json_response(serialize_order(order, bot.id), status=201, headers=headers)
-
-    def valid_qr() -> bool:
-        path = photo_path(db.setting("qr_photo"))
-        return bool(path and path.is_file())
 
     app = web.Application()
     app.router.add_get("/miniapp/", index)
