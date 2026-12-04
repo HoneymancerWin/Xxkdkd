@@ -308,7 +308,7 @@ async def cb_orders(c: CallbackQuery) -> None:
 @router.callback_query(F.data == "ad:payment_requests")
 async def payment_requests(c: CallbackQuery) -> None:
     orders = db.q("SELECT * FROM orders WHERE status='awaiting_details' AND bot_id=? ORDER BY id LIMIT 15", c.bot.id)
-    kb = [[b(f"#{o['id']} · {o['title'][:22]} · {shop.order_rub(o)} ₽ · {shop.MANUAL_METHODS[o['method']]}",
+    kb = [[b(f"#{o['id']} · {o['title'][:22]} · {shop.order_payment_amount(o)} · {shop.MANUAL_METHODS[o['method']]}",
              f"od:view:{o['id']}")] for o in orders]
     kb.append([b("« Назад", "ad:home")])
     await c.answer()
@@ -327,8 +327,7 @@ async def cb_order(c: CallbackQuery) -> None:
         if o["status"] in ("pending", "review") else []
     if o["status"] == "awaiting_details":
         if o["bot_id"] == c.bot.id:
-            label = "Выдать QR" if o["method"] == "qr" else "Выдать реквизиты"
-            kb.append([b(label, f"od:issue:{o['id']}")])
+            kb.append([b(shop.ISSUE_BUTTONS[o["method"]], f"od:issue:{o['id']}")])
         kb.append([b("❌ Отменить заявку", f"rc:no:{o['id']}")])
     if o["status"] == "pending" and o["bot_id"] == c.bot.id and o["payment_instructions"]:
         kb.append([b("Повторить отправку", f"od:resend:{o['id']}")])
@@ -337,11 +336,22 @@ async def cb_order(c: CallbackQuery) -> None:
     kb.append([b("« К заказам", "ad:orders")])
     status = "ожидает выдачи" if o["status"] == "awaiting_details" else o["status"]
     method = shop.MANUAL_METHODS.get(o["method"], o["method"])
-    await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {shop.usd(o['amount'])} ≈ {shop.order_rub(o)} ₽"
+    amount = shop.order_payment_amount(o)
+    if o["method"] != "usdt":
+        amount = f"{shop.usd(o['amount'])} ≈ {shop.order_rub(o)} ₽"
+    await edit(c, f"<b>Заказ #{o['id']}</b>\n{html.escape(o['title'])}\nСумма: {amount}"
                   + (f" · бонусами {shop.usd(o['bonus_used'])}" if o["bonus_used"] else "")
                   + (f" · промокод {o['promo']}" if o["promo"] else "")
                   + f"\nОплата: {method} · Статус: {status}\nБот: {o['bot']}\nКлиент: {shop.who(o['user_id'])}",
                InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+ORDER_PAYMENT_PROMPTS = {
+    "qr": "Пришлите QR-код СБП как фото.",
+    "card": "Пришлите реквизиты одним текстовым сообщением.",
+    "usdt": ("Пришлите одним сообщением сеть USDT на первой строке и адрес кошелька на второй. "
+             "Если для перевода нужен memo, добавьте его третьей строкой."),
+}
 
 
 @router.callback_query(F.data.regexp(r"^od:issue:\d+$"), F.message.chat.type == "private")
@@ -351,8 +361,8 @@ async def ask_for_payment_instructions(c: CallbackQuery, state: FSMContext) -> N
     if not order:
         await c.answer("Заявка уже обработана или принадлежит другому боту.", show_alert=True)
         return
-    prompt = "Пришлите QR-код СБП как фото." if order["method"] == "qr" else "Пришлите реквизиты одним текстовым сообщением."
-    await ask(c, state, "order_payment", f"Заказ #{order_id} · {shop.order_rub(order)} ₽\n{prompt}", order_id=order_id)
+    prompt = ORDER_PAYMENT_PROMPTS[order["method"]]
+    await ask(c, state, "order_payment", f"Заказ #{order_id} · {shop.order_payment_amount(order)}\n{prompt}", order_id=order_id)
 
 
 async def deliver_payment_instructions(m: Message, order: dict) -> None:
@@ -390,6 +400,14 @@ async def save_order_payment(m: Message, state: FSMContext, order_id: int) -> No
             await m.answer("Пришлите QR-код как фото.")
             return
         details = await save_photo(m)
+    elif order["method"] == "usdt":
+        lines = [line.strip() for line in (m.text or "").strip().splitlines()]
+        if (len(lines) not in (2, 3) or not 1 <= len(lines[0]) <= 80
+                or not re.fullmatch(r"[-a-zA-Z0-9_:+/=]{16,160}", lines[1])
+                or (len(lines) == 3 and not 1 <= len(lines[2]) <= 128)):
+            await m.answer(ORDER_PAYMENT_PROMPTS["usdt"])
+            return
+        details = "\n".join(lines)
     else:
         details = (m.text or "").strip()
         if not 1 <= len(details) <= 2000 or details == "-":

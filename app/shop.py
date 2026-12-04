@@ -36,6 +36,14 @@ def order_rub(order: dict) -> str:
     return f"{order['amount_rub']:,}".replace(",", " ")
 
 
+def order_payment_amount(order: dict) -> str:
+    if order["method"] == "usdt":
+        return f"{order['amount']:.2f} USDT"
+    if order["method"] in MANUAL_METHODS:
+        return f"{order_rub(order)} ₽"
+    return usd(order["amount"])
+
+
 def sale_price(base: float) -> float:
     return round(base * (1 - promo_percent() / 100), 2)
 
@@ -139,7 +147,8 @@ if os.environ.get("XROCKET_TOKEN", "").strip():
     PROVIDERS["xrocket"] = XRocket(os.environ["XROCKET_TOKEN"].strip())
 
 
-MANUAL_METHODS = {"qr": "QR/СБП", "card": "Перевод по реквизитам"}
+MANUAL_METHODS = {"qr": "QR/СБП", "card": "Перевод по реквизитам", "usdt": "Криптовалюта (USDT)"}
+ISSUE_BUTTONS = {"qr": "Выдать QR", "card": "Выдать реквизиты", "usdt": "Выдать кошелёк USDT"}
 
 
 def pay_methods() -> list[str]:
@@ -151,7 +160,7 @@ def pay_methods() -> list[str]:
 
 def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str, request_id: str | None = None) -> dict:
     c = checkout(u, n)
-    amount_rub = round(c["amount"] * db.num("rate", 100))
+    amount_rub = None if method == "usdt" else round(c["amount"] * db.num("rate", 100))
     status = "awaiting_details" if request_id and c["amount"] > 0 else "pending"
     order_id = db.ex("INSERT INTO orders(user_id, node_id, title, base, amount, promo, bonus_used, method, bot_id, bot, "
                      "created_at, amount_rub, request_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -176,14 +185,13 @@ async def notify_admins(bot: Bot, text: str, kb: InlineKeyboardMarkup | None = N
 
 async def notify_payment_request(bot: Bot, order: dict) -> None:
     order_id = order["id"]
-    method = MANUAL_METHODS[order["method"]]
-    label = "Выдать QR" if order["method"] == "qr" else "Выдать реквизиты"
+    method = order["method"]
     await notify_admins(
         bot, f"💳 <b>Заявка на оплату #{order_id}</b>\n\n"
-             f"{html.escape(order['title'])} · <b>{order_rub(order)} ₽</b>\n"
-             f"Способ: {method}\nКлиент: {who(order['user_id'])}",
+             f"{html.escape(order['title'])} · <b>{order_payment_amount(order)}</b>\n"
+             f"Способ: {MANUAL_METHODS[method]}\nКлиент: {who(order['user_id'])}",
         InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text=label, callback_data=f"od:issue:{order_id}"),
+            InlineKeyboardButton(text=ISSUE_BUTTONS[method], callback_data=f"od:issue:{order_id}"),
             InlineKeyboardButton(text="Открыть заказ", callback_data=f"od:view:{order_id}"),
         ]]),
     )
@@ -218,9 +226,10 @@ async def mark_paid(bot: Bot, order_id: int) -> bool:
         await bot.send_message(u["id"], db.setting("paid_text", lang).replace("{order}", str(order_id)))
     except Exception as e:
         log.warning("Не удалось уведомить клиента %s: %s", u["id"], e)
+    amount = order_payment_amount(o) if o["method"] == "usdt" else usd(o["amount"])
     await notify_admins(bot, f"💰 <b>Оплачен заказ #{order_id}</b> ({o['method']}, бот {o['bot']})\n"
-                             f"{o['title']} · {usd(o['amount'])}" + (f" + бонусы {usd(o['bonus_used'])}" if o["bonus_used"] else "")
-                             + (f" · промокод {o['promo']}" if o["promo"] else "") + f"\nКлиент: {who(u['id'])}",
+                             f"{html.escape(o['title'])} · {amount}" + (f" + бонусы {usd(o['bonus_used'])}" if o["bonus_used"] else "")
+                             + (f" · промокод {html.escape(o['promo'])}" if o["promo"] else "") + f"\nКлиент: {who(u['id'])}",
                         done_kb(order_id))
     return True
 

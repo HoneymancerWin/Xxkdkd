@@ -25,6 +25,7 @@ const labels = {
   awaiting_details: ["Ожидает выдачи", "Awaiting payment details"],
   waitingQr: ["Менеджер пришлёт QR-код в чат с ботом.", "A manager will send the QR code in the bot chat."],
   waitingCard: ["Менеджер пришлёт реквизиты в чат с ботом.", "A manager will send the bank details in the bot chat."],
+  waitingUsdt: ["Менеджер пришлёт адрес кошелька и сеть в чат с ботом.", "A manager will send the wallet address and network in the bot chat."],
   pending: ["Ожидает оплаты", "Awaiting payment"], review: ["Проверка оплаты", "Under review"],
   paid: ["Оплачен", "Paid"], done: ["Выполнен", "Completed"], cancelled: ["Отменён", "Cancelled"],
   bonus: ["Бонусный баланс", "Bonus balance"], friends: ["Приглашено друзей", "Friends invited"],
@@ -37,10 +38,13 @@ const labels = {
   delivery: ["Выдача", "Delivery"], guarantee: ["Гарантии", "Guarantees"],
   deliverySmall: ["В чате с менеджером", "In the manager chat"],
   guaranteeSmall: ["Поддержка в чате", "Support in chat"], payment: ["Оплата", "Payment"],
-  qr: ["СБП · рубли", "SBP · RUB"], card: ["Реквизиты", "Bank details"],
+  qr: ["СБП · рубли", "SBP · RUB"], card: ["Реквизиты", "Bank details"], usdt: ["USDT", "USDT"],
   qrTitle: ["Оплата по СБП", "Pay through SBP"], cardTitle: ["Перевод по реквизитам", "Bank transfer"],
+  usdtTitle: ["Перевод в USDT", "Pay with USDT"],
   confirmedBy: ["Подтверждает менеджер", "Confirmed by a manager"],
   confirmedText: ["После оплаты отправьте чек в чат с ботом. Менеджер проверит платёж.", "Send the receipt in the bot chat. A manager will verify your payment."],
+  confirmUsdt: ["После перевода отправьте TXID или скриншот в чат с ботом. Менеджер проверит платёж.",
+    "Send the transaction ID or a screenshot in the bot chat. A manager will verify the payment."],
   how: ["Как это проходит", "How it works"], contact: ["Связь", "Contact"], work: ["Выполнение", "Delivery"],
   confirmation: ["Подтверждение", "Confirmation"],
   howPay: ["Выберите способ оплаты и пришлите чек через бота.", "Select a payment method and send your receipt through the bot."],
@@ -51,6 +55,7 @@ const labels = {
   apply: ["Ввести", "Apply"], applied: ["Применён", "Applied"], promo_bad: ["Такого промокода нет.", "Unknown promo code."],
   discount: ["Скидка", "Discount"], useBonus: ["Списать бонусы", "Use bonuses"], total: ["Итого", "Total"],
   placeQr: ["Оформить по СБП", "Place SBP order"], placeCard: ["Оформить перевод", "Place transfer order"],
+  placeUsdt: ["Оформить в USDT", "Place USDT order"],
   placing: ["Создаём заказ…", "Placing order…"], quoting: ["Считаем итог…", "Calculating total…"],
   orderError: ["Не удалось оформить заказ. Попробуйте ещё раз.", "Could not place the order. Try again."],
   no_payment_admin: ["Для выдачи оплаты ещё не назначен администратор. Напишите в поддержку.", "No payment manager is configured yet. Contact support."],
@@ -58,6 +63,8 @@ const labels = {
   active: ["Активные", "Active"], completed: ["Завершённые", "Completed"],
   orderCount: ["Всего заказов", "Total orders"], orderPaid: ["Оплачено", "Paid"],
   qrOpen: ["Открыть QR в боте", "Open QR in the bot"], cardOpen: ["Открыть реквизиты в боте", "Open bank details in the bot"],
+  usdtOpen: ["Открыть кошелёк в боте", "Open wallet details in the bot"],
+  usdtReceipt: ["Отправить TXID или скриншот", "Send TXID or screenshot"],
   orderHelp: ["Написать менеджеру по заказу", "Message a manager about the order"],
 };
 let shop = {};
@@ -71,6 +78,12 @@ const sheets = [];
 
 const tr = key => labels[key]?.[language] ?? key;
 const usd = value => new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"}).format(value);
+const paymentAmount = (value, method) => method === "usdt" ? `${value.toFixed(2)} USDT` : usd(value);
+const paymentLabels = {
+  qr: {waiting: "waitingQr", place: "placeQr", open: "qrOpen", proof: "receipt", confirmation: "confirmedText"},
+  card: {waiting: "waitingCard", place: "placeCard", open: "cardOpen", proof: "receipt", confirmation: "confirmedText"},
+  usdt: {waiting: "waitingUsdt", place: "placeUsdt", open: "usdtOpen", proof: "usdtReceipt", confirmation: "confirmUsdt"},
+};
 const rub = value => `${String(value).replace(/\B(?=(\d{3})+(?!\d))/g, " ")} ₽`;
 
 function element(tag, className = "", text = "") {
@@ -357,8 +370,9 @@ function showProduct(item) {
 
 function paymentSteps(method) {
   if (!method) return element("p", "notice", tr("unavailable"));
+  const {waiting, confirmation} = paymentLabels[method];
   const steps = element("div", "panel method-steps");
-  for (const [title, text, glyph] of [[`${method}Title`, method === "qr" ? "waitingQr" : "waitingCard", "card"], ["confirmedBy", "confirmedText", "shield"]]) {
+  for (const [title, text, glyph] of [[`${method}Title`, waiting, "card"], ["confirmedBy", confirmation, "shield"]]) {
     const row = element("article");
     const details = element("div");
     details.append(element("strong", "", tr(title)), element("p", "muted", tr(text)));
@@ -368,20 +382,20 @@ function paymentSteps(method) {
   return steps;
 }
 
-function checkoutSummary(item, quote) {
+function checkoutSummary(item, quote, method) {
   const summary = element("div", "panel checkout-summary");
   summary.append(element("span", "eyebrow", tr("order")));
   const lines = [[item.name, usd(quote.base)]];
   if (quote.discount) lines.push([tr("discount"), `−${usd(quote.discount)}`]);
   if (quote.bonus) lines.push([tr("bonus"), `−${usd(quote.bonus)}`]);
-  lines.push([tr("total"), usd(quote.usd)]);
+  lines.push([tr("total"), paymentAmount(quote.usd, method)]);
   for (const [label, value] of lines) {
     const total = label === tr("total");
     const row = element("div", `summary-row${total ? " total" : ""}`);
     row.append(element("span", "", label), element(total ? "strong" : "span", "", value));
     summary.append(row);
   }
-  summary.append(element("small", "rubles", `≈ ${rub(quote.rub)}`));
+  if (quote.rub !== null) summary.append(element("small", "rubles", `≈ ${rub(quote.rub)}`));
   return summary;
 }
 
@@ -459,7 +473,7 @@ function showCheckout(item) {
   function setQuote(value) {
     quote = value;
     quotedOptions = signature();
-    summary.replaceChildren(checkoutSummary(item, quote));
+    summary.replaceChildren(checkoutSummary(item, quote, method));
   }
 
   function updateButtons() {
@@ -469,7 +483,7 @@ function showCheckout(item) {
         if (pending || method === name) return;
         method = name;
         updateButtons();
-      refreshQuote();
+        refreshQuote();
       })));
   }
 
@@ -478,7 +492,8 @@ function showCheckout(item) {
     place.disabled = busy || !quote;
     promo.disabled = apply.disabled = bonus.disabled = busy;
     methods.querySelectorAll("button").forEach(control => { control.disabled = busy; });
-    place.textContent = state ? tr(state) : `${tr(method === "qr" ? "placeQr" : "placeCard")}${quote ? ` · ${usd(quote.usd)}` : ""}`;
+    const amount = quote ? ` · ${paymentAmount(quote.usd, method)}` : "";
+    place.textContent = state ? tr(state) : tr(paymentLabels[method].place) + amount;
     apply.textContent = quote?.discount && quotedOptions === signature() ? tr("applied") : tr("apply");
   }
 
@@ -564,15 +579,16 @@ function renderOrders() {
     const date = new Intl.DateTimeFormat(language ? "en" : "ru").format(new Date(order.created_at * 1000));
     details.append(element("strong", "", order.name), element("p", "muted", `№ ${order.id} · ${date}`),
       element("p", "badge", `• ${tr(order.status)}${order.rub ? ` · ${order.rub} ₽` : ""}`));
-    heading.append(icon("orders", true), details, element("strong", "", usd(order.usd)));
+    heading.append(icon("orders", true), details, element("strong", "", paymentAmount(order.usd, order.method)));
     card.append(heading);
     if (order.status === "awaiting_details") {
-      card.append(element("p", "muted", tr(order.method === "qr" ? "waitingQr" : "waitingCard")));
+      card.append(element("p", "muted", tr(paymentLabels[order.method].waiting)));
     }
     if (order.receipt) {
       const actions = element("div", "order-actions");
-      actions.append(button(tr(order.method === "qr" ? "qrOpen" : "cardOpen"), () => botAction(`payment_${order.id}`), "secondary"),
-        button(tr("receipt"), () => botAction(`receipt_${order.id}`), "secondary"));
+      const {open, proof} = paymentLabels[order.method];
+      actions.append(button(tr(open), () => botAction(`payment_${order.id}`), "secondary"),
+        button(tr(proof), () => botAction(`receipt_${order.id}`), "secondary"));
       card.append(actions);
     }
     list.append(card);

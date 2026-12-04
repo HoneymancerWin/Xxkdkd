@@ -1,6 +1,7 @@
 """Клиентская часть: панель, каталог, оплата, чат с менеджером, заказы, профиль с рефералкой."""
 import html
 import logging
+import re
 from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
@@ -52,9 +53,9 @@ async def start(m: Message, command: CommandObject) -> None:
         return
     if m.chat.type == ChatType.PRIVATE and ref.startswith("receipt_") and ref[8:].isdigit() and len(ref[8:]) < 19:
         order_id = int(ref[8:])
-        if pending_transfer(order_id, u["id"], m.bot.id):
+        if order := pending_transfer(order_id, u["id"], m.bot.id):
             db.set_user(u["id"], mode=f"receipt:{order_id}")
-            await m.answer(db.setting("receipt_ask", u["lang"]).replace("{order}", str(order_id)))
+            await m.answer(receipt_prompt(order, u["lang"]))
         else:
             await m.answer(db.setting("receipt_unavailable", u["lang"]))
         return
@@ -77,9 +78,9 @@ async def my_orders(m: Message, u: dict) -> None:
         await m.answer(db.setting("orders_empty", lang), reply_markup=kb)
         return
     lines = [f"<b>#{o['id']}</b> · {html.escape(o['title'])} · "
-             f"{shop.order_rub(o) + ' ₽' if o['method'] in shop.MANUAL_METHODS else shop.usd(o['amount'])}\n"
+             f"{shop.order_payment_amount(o)}\n"
              f"{datetime.fromtimestamp(o['created_at']):%d.%m.%Y} · {STATUS.get(o['status'], o['status'])}" for o in orders]
-    receipt_buttons = [[b(f"{db.setting('btn_receipt', lang)} #{o['id']}", f"receipt:{o['id']}")]
+    receipt_buttons = [[b(f"{receipt_label(o, lang)} #{o['id']}", f"receipt:{o['id']}")]
                        for o in orders if o["status"] == "pending" and o["method"] in shop.MANUAL_METHODS
                        and o["bot_id"] == m.bot.id]
     kb = InlineKeyboardMarkup(inline_keyboard=receipt_buttons) if receipt_buttons else None
@@ -145,8 +146,20 @@ async def relay_to_admins(m: Message, u: dict, title: str) -> None:
 
 
 def pending_transfer(order_id: int, user_id: int, bot_id: int) -> dict | None:
-    return db.q1("SELECT * FROM orders WHERE id=? AND user_id=? AND bot_id=? "
-                 "AND status='pending' AND method IN ('qr', 'card')", order_id, user_id, bot_id)
+    order = db.q1("SELECT * FROM orders WHERE id=? AND user_id=? AND bot_id=? AND status='pending'",
+                  order_id, user_id, bot_id)
+    return order if order and order["method"] in shop.MANUAL_METHODS else None
+
+
+def receipt_prompt(order: dict, lang: str) -> str:
+    key = "usdt_receipt_ask" if order["method"] == "usdt" else "receipt_ask"
+    return db.setting(key, lang).replace("{order}", str(order["id"]))
+
+
+def receipt_label(order: dict, lang: str) -> str:
+    if order["method"] == "usdt":
+        return "Отправить TXID или скриншот" if lang == "ru" else "Send TXID or screenshot"
+    return db.setting("btn_receipt", lang)
 
 
 async def submit_receipt(m: Message, u: dict, order_id: int) -> None:
@@ -156,8 +169,9 @@ async def submit_receipt(m: Message, u: dict, order_id: int) -> None:
         db.set_user(u["id"], mode="")
         await m.answer(db.setting("receipt_unavailable", lang))
         return
-    if not (m.photo or m.document):
-        await m.answer(db.setting("receipt_ask", lang).replace("{order}", str(order_id)))
+    txid = o["method"] == "usdt" and re.fullmatch(r"[-a-zA-Z0-9_+/=]{32,128}", (m.text or "").strip())
+    if not (m.photo or m.document or txid):
+        await m.answer(receipt_prompt(o, lang))
         return
     db.ex("UPDATE orders SET status='review' WHERE id=?", order_id)
     db.set_user(u["id"], mode="")
@@ -167,7 +181,7 @@ async def submit_receipt(m: Message, u: dict, order_id: int) -> None:
             await m.bot.copy_message(admin, m.chat.id, m.message_id)
             await m.bot.send_message(
                 admin, f"🧾 <b>Чек по заказу #{order_id}</b> ({shop.MANUAL_METHODS[o['method']]})\n"
-                f"{html.escape(o['title'])} · {shop.order_rub(o)} ₽\nКлиент: {shop.who(u['id'])}",
+                f"{html.escape(o['title'])} · {shop.order_payment_amount(o)}\nКлиент: {shop.who(u['id'])}",
                 parse_mode="HTML", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                     b("✅ Подтвердить оплату", f"rc:ok:{order_id}"),
                     b("❌ Отклонить", f"rc:no:{order_id}")]]))
@@ -367,12 +381,13 @@ async def select_receipt(c: CallbackQuery) -> None:
     order_id = int(c.data[8:])
     u = u_of(c)
     lang = u["lang"]
-    if not pending_transfer(order_id, u["id"], c.bot.id):
+    order = pending_transfer(order_id, u["id"], c.bot.id)
+    if not order:
         await c.answer(db.setting("receipt_unavailable", lang), show_alert=True)
         return
     db.set_user(u["id"], mode=f"receipt:{order_id}")
     await c.answer()
-    await c.message.answer(db.setting("receipt_ask", lang).replace("{order}", str(order_id)))
+    await c.message.answer(receipt_prompt(order, lang))
 
 
 @router.callback_query(F.data.regexp(r"^pay:[a-z]+:\d+$"), F.message)
@@ -411,20 +426,31 @@ async def show_transfer_instructions(m: Message, u: dict, order: dict) -> None:
 
 async def send_transfer_instructions(bot: Bot, u: dict, order: dict) -> bool:
     method, order_id, lang = order["method"], order["id"], u["lang"]
-    details = order["payment_instructions"] or db.setting("qr_photo" if method == "qr" else "card_details")
+    details = order["payment_instructions"]
+    if not details and method in ("qr", "card"):
+        details = db.setting("qr_photo" if method == "qr" else "card_details")
     media = photo_input(bot, details) if method == "qr" else None
     if not details or (method == "qr" and not media):
         return False
-    text = db.setting(f"{method}_text", lang).replace("{order}", str(order_id)).replace("{rub}", shop.order_rub(order))
+    template = db.setting(f"{method}_text", lang).replace("{order}", str(order_id))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [b(db.setting("btn_receipt", lang), f"receipt:{order_id}")],
+        [b(receipt_label(order, lang), f"receipt:{order_id}")],
         [b(db.setting("btn_write_manager", lang), "chat")],
     ])
-    if method == "qr":
+    if method == "usdt":
+        network, address, *memo = details.splitlines()
+        network_label, address_label = ("Сеть", "Кошелёк") if lang == "ru" else ("Network", "Wallet")
+        destination = f"{network_label}: <b>{html.escape(network)}</b>\n{address_label}: <code>{html.escape(address)}</code>"
+        if memo:
+            destination += f"\nMemo: <code>{html.escape(memo[0])}</code>"
+        text = template.replace("{amount}", shop.order_payment_amount(order)).replace("{details}", destination)
+        await bot.send_message(u["id"], text, parse_mode="HTML", reply_markup=keyboard)
+    elif method == "qr":
+        text = template.replace("{rub}", shop.order_rub(order))
         msg = await bot.send_photo(u["id"], media, caption=text, parse_mode="HTML", reply_markup=keyboard)
         remember_photo(bot, details, msg)
     else:
-        await bot.send_message(u["id"], text.replace("{details}", html.escape(details)), parse_mode="HTML",
-                               reply_markup=keyboard)
+        text = template.replace("{rub}", shop.order_rub(order)).replace("{details}", html.escape(details))
+        await bot.send_message(u["id"], text, parse_mode="HTML", reply_markup=keyboard)
     db.set_user(u["id"], mode=f"receipt:{order_id}")
     return True

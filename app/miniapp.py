@@ -97,7 +97,7 @@ def make_app(bots: list[Bot]) -> web.Application:
         pending = manual and order["status"] == "pending" and order["bot_id"] == bot_id
         return {"id": order["id"], "name": order["title"], "status": order["status"],
                 "created_at": order["created_at"], "usd": order["amount"],
-                "rub": shop.order_rub(order) if manual else "",
+                "rub": shop.order_rub(order) if order["method"] in ("qr", "card") else "",
                 "method": order["method"], "receipt": pending}
 
     async def index(request: web.Request) -> web.StreamResponse:
@@ -188,7 +188,7 @@ def make_app(bots: list[Bot]) -> web.Application:
         quote = shop.checkout(offer, node)
         if offer["promo"] and not quote["code"]:
             return web.json_response({"error": "promo_bad"}, status=400, headers=headers)
-        rubles = round(quote["amount"] * db.num("rate", 100))
+        rubles = None if method == "usdt" else round(quote["amount"] * db.num("rate", 100))
         total = {"base": shop.sale_price(node["price"]), "usd": quote["amount"], "rub": rubles,
                  "discount": round(shop.sale_price(node["price"]) - quote["price"], 2), "bonus": quote["bonus"]}
         if not creating:

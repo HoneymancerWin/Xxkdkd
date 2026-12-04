@@ -89,6 +89,8 @@ DEFAULT_SETTINGS = {
                    "Send your receipt after the transfer. The manager will verify the payment."),
     "receipt_ask": L("Пришлите чек по заказу #{order} фото или файлом.",
                      "Send your receipt for order #{order} as a photo or file."),
+    "usdt_receipt_ask": L("Пришлите TXID (хеш транзакции) по заказу #{order} или приложите скриншот перевода.",
+                          "Send the transaction ID for order #{order}, or attach a screenshot of the transfer."),
     "receipt_unavailable": L("Этот заказ больше не ожидает чек.", "This order is no longer waiting for a receipt."),
     "receipt_retry": L("Не удалось передать чек менеджеру. Попробуйте ещё раз или напишите в поддержку.",
                        "The receipt could not be sent to the manager. Try again or contact support."),
@@ -97,6 +99,10 @@ DEFAULT_SETTINGS = {
                  "менеджер проверит и подтвердит заказ.",
                  "📷 <b>SBP QR payment</b>\n\nOrder #{order} · amount <b>{rub} ₽</b>\n\n"
                  "Scan the QR code in your banking app and pay.\nThen <b>send a screenshot of the receipt here</b>."),
+    "usdt_text": L("💎 <b>Оплата в USDT</b>\n\nЗаказ #{order} · к оплате <b>{amount}</b>\n\n{details}\n\n"
+                   "Переведите USDT в указанной сети, затем отправьте TXID или скриншот перевода. Менеджер проверит оплату.",
+                   "💎 <b>USDT payment</b>\n\nOrder #{order} · amount <b>{amount}</b>\n\n{details}\n\n"
+                   "Send USDT on the specified network and submit the transaction ID or a screenshot for verification."),
     "receipt_sent": L("✅ Чек получен. Менеджер проверит оплату и подтвердит заказ.",
                       "✅ Receipt received. The manager will check the payment and confirm the order."),
     "paid_text": L("✅ Оплата получена! Заказ #{order} оплачен.\nМенеджер скоро свяжется с вами в этом чате.",
