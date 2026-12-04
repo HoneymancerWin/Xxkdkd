@@ -222,7 +222,7 @@ dialog::backdrop { background: #09070c99; }
 .review-card header { display: flex; justify-content: space-between; gap: .4rem; margin-bottom: .16rem; font-size: .77rem; }
 .review-card .stars { color: var(--gold); letter-spacing: .09em; font-size: .72rem; }
 .review-card .text-link { margin-top: .3rem; padding-left: 0; }
-.review-image { display: block; width: min(100%, 14rem); height: auto; margin: .3rem auto; border-radius: .6rem; }
+.review-image { display: block; width: min(100%, 24rem); height: auto; margin: .3rem auto; border-radius: .6rem; }
 .archive-note { margin: .58rem .12rem; }
 .faq { padding: 0; overflow: hidden; }
 .faq details { padding: .65rem .75rem; }

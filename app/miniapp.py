@@ -14,6 +14,7 @@ from aiogram import Bot
 from . import db, reviews, season, shop
 from .config import ADMIN_IDS, BASE
 from .descriptions import DESCRIPTIONS
+from .ui import photo_path, review_photo_ref
 
 WEB = BASE / "app" / "web"
 INIT_DATA_TTL = 3600
@@ -112,7 +113,8 @@ def make_app(bots: list[Bot]) -> web.Application:
     async def art(request: web.Request) -> web.StreamResponse:
         name = request.match_info["name"]
         if name == "review-screenshot.png":
-            return web.FileResponse(BASE / "assets" / name)
+            return web.FileResponse(photo_path(review_photo_ref()),
+                                    headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"})
         return web.FileResponse(WEB / "art" / name)
 
     async def storefront(request: web.Request) -> web.Response:

@@ -71,6 +71,7 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
         [b("💳 Заявки на оплату", "ad:payment_requests")],
         [b("✨ Премиум-эмодзи", "ad:emojis")],
         [b("📦 Заказы", "ad:orders"), b("⭐️ Отзывы на проверке", "ad:feedback")],
+        [b("🖼 Фото отзыва", "ad:review_photo")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
     ])
 
@@ -470,6 +471,44 @@ async def pending_feedback(c: CallbackQuery) -> None:
     await edit(c, "Отзывы на проверке" if pending else "Нет отзывов на проверке", InlineKeyboardMarkup(inline_keyboard=kb))
 
 
+@router.callback_query(F.data == "ad:review_photo", F.message.chat.type == "private")
+async def ask_review_photo(c: CallbackQuery, state: FSMContext) -> None:
+    await ask(c, state, "review_photo",
+              "Пришлите скриншот отзыва фото или файлом PNG/JPG до 10 МБ. Для исходного качества отправьте как файл.")
+
+
+async def save_review_photo(m: Message, state: FSMContext, back: InlineKeyboardMarkup) -> None:
+    upload = m.photo[-1] if m.photo else m.document
+    limit = 10 * 1024 * 1024
+    if not upload or (upload.file_size or 0) > limit:
+        await m.answer("Пришлите фото или файл PNG/JPG до 10 МБ.")
+        return
+    try:
+        stream = await m.bot.download(upload)
+        image_bytes = stream.read(limit + 1)
+        if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = ".png"
+        elif image_bytes.startswith(b"\xff\xd8\xff"):
+            extension = ".jpg"
+        else:
+            await m.answer("Поддерживаются PNG и JPG.")
+            return
+        if len(image_bytes) > limit:
+            await m.answer("Файл должен быть до 10 МБ.")
+            return
+        folder = DATA / "photos"
+        folder.mkdir(exist_ok=True)
+        name = f"review-{uuid.uuid4().hex}{extension}"
+        (folder / name).write_bytes(image_bytes)
+    except (OSError, TelegramAPIError):
+        log.warning("Не удалось сохранить фото отзыва")
+        await m.answer("Не удалось сохранить фото. Попробуйте отправить его ещё раз.")
+        return
+    db.set_setting("review_photo", "ru", f"file:{name}")
+    await state.clear()
+    await m.answer("✅ Фото отзыва обновлено в боте и мини-приложении.", reply_markup=back)
+
+
 @router.callback_query(F.data.regexp(r"^ad:feedback:\d+$"))
 async def view_feedback(c: CallbackQuery) -> None:
     review = db.q1("SELECT * FROM feedback WHERE id=? AND status='pending'", int(c.data.split(":")[-1]))
@@ -500,6 +539,9 @@ async def on_input(m: Message, state: FSMContext) -> None:
     field, lang = data["field"], lang_of(m.from_user.id)
     value = (m.text or "").strip()
     back_home = InlineKeyboardMarkup(inline_keyboard=[[b("« В админку", "ad:home")]])
+    if field == "review_photo":
+        await save_review_photo(m, state, back_home)
+        return
     if field == "order_payment":
         await save_order_payment(m, state, data["order_id"])
         return

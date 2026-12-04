@@ -11,7 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import db, shop
 from .config import ADMIN_IDS
-from .ui import b, main_keyboard, photo_input, remember_photo, review_page, screen, send, show
+from .ui import b, main_keyboard, photo_input, remember_photo, review_page, review_photo_ref, screen, send, show
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -247,7 +247,7 @@ async def change_review_page(c: CallbackQuery) -> None:
 @router.callback_query(F.data == "reviewphoto", F.message.chat.type == ChatType.PRIVATE)
 async def review_photo(c: CallbackQuery) -> None:
     await c.answer()
-    await send(c.bot, c.message.chat.id, "Скриншот отзыва · 01.12.2026", "asset:review-screenshot.png", None)
+    await send(c.bot, c.message.chat.id, "Скриншот отзыва · 01.12.2026", review_photo_ref(), None)
 
 
 @router.callback_query(F.data == "feedback", F.message.chat.type == ChatType.PRIVATE)

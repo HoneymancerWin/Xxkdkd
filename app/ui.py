@@ -4,8 +4,8 @@ import re
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
-                           KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
+from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup,
+                           InputMediaAnimation, InputMediaPhoto, KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
 
 from . import db, reviews, season, shop
 from .descriptions import DESCRIPTIONS
@@ -17,7 +17,7 @@ EMOJI_BUTTONS = {
     "manager": "Написать менеджеру", "qr": "Оплатить по QR", "card": "Получить реквизиты",
     "back": "Назад", "home": "В главное меню",
 }
-_file_ids: dict[tuple[int, str], str] = {}  # (бот, фото) → file_id: у каждого бота свои
+_file_ids: dict[tuple[int, str], str] = {}  # (бот, медиа) → file_id: у каждого бота свои
 
 
 def photo_path(value: str):
@@ -26,6 +26,12 @@ def photo_path(value: str):
     if value.startswith("file:"):
         return DATA / "photos" / value[5:]
     return None
+
+
+def review_photo_ref() -> str:
+    value = db.setting("review_photo")
+    path = photo_path(value)
+    return value if path and path.is_file() else "asset:review-screenshot.png"
 
 
 def photo_input(bot: Bot, value: str):
@@ -39,6 +45,13 @@ def photo_input(bot: Bot, value: str):
 def remember_photo(bot: Bot, value: str, msg: Message | bool) -> None:
     if isinstance(msg, Message) and msg.photo:
         _file_ids[(bot.id, value)] = msg.photo[-1].file_id
+
+
+def remember_media(bot: Bot, value: str, msg: Message | bool) -> None:
+    if isinstance(msg, Message) and msg.animation:
+        _file_ids[(bot.id, value)] = msg.animation.file_id
+    else:
+        remember_photo(bot, value, msg)
 
 
 def b(text: str, data: str) -> InlineKeyboardButton:
@@ -171,6 +184,8 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
                        configured_button("orders", db.setting("btn_orders", lang), callback_data="orders")])
     kb += nav(n, lang)
     photo = db.inherited_photo(n)
+    if not n["parent_id"] and photo == "asset:catalog.jpg" and photo_path("asset:main-menu.mp4").is_file():
+        photo = "asset:main-menu.mp4"
     if photo == "asset:catalog.jpg" and season.winter_days() is not None:
         section = n
         while section["parent_id"] and section["parent_id"] != db.root()["id"]:
@@ -231,8 +246,9 @@ async def send(bot: Bot, chat_id: int, text: str, photo: str, kb: InlineKeyboard
     async def post(markup):
         media = photo_input(bot, photo) if photo else None
         if media:
-            msg = await bot.send_photo(chat_id, media, caption=text[:1024], reply_markup=markup, parse_mode="HTML")
-            remember_photo(bot, photo, msg)
+            send_media = bot.send_animation if photo.lower().endswith((".mp4", ".gif")) else bot.send_photo
+            msg = await send_media(chat_id, media, caption=text[:1024], reply_markup=markup, parse_mode="HTML")
+            remember_media(bot, photo, msg)
         else:
             await bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
 
@@ -240,26 +256,27 @@ async def send(bot: Bot, chat_id: int, text: str, photo: str, kb: InlineKeyboard
 
 
 async def show(target: Message | CallbackQuery, text: str, photo: str, kb: InlineKeyboardMarkup) -> None:
-    """Новое сообщение (из нижней панели) или замена текущего (из кнопок), с фото или без."""
+    """Новое сообщение из нижней панели или замена текущего из кнопок."""
     bot = target.bot
     if isinstance(target, Message):
         await send(bot, target.chat.id, text, photo, kb)
         return
     msg = target.message
     media = photo_input(bot, photo) if photo else None
+    old_media = bool(msg.photo or msg.animation)
     async def edit(markup):
-        if media and msg.photo:
-            new = await msg.edit_media(InputMediaPhoto(media=media, caption=text[:1024], parse_mode="HTML"),
-                                       reply_markup=markup)
-            remember_photo(bot, photo, new)
-        elif not media and not msg.photo:
+        if media and old_media:
+            media_type = InputMediaAnimation if photo.lower().endswith((".mp4", ".gif")) else InputMediaPhoto
+            new = await msg.edit_media(media_type(media=media, caption=text[:1024], parse_mode="HTML"), reply_markup=markup)
+            remember_media(bot, photo, new)
+        elif not media and not old_media:
             await msg.edit_text(text, reply_markup=markup, parse_mode="HTML")
         else:
-            await msg.delete()
             await send(bot, msg.chat.id, text, photo, markup)
+            await msg.delete()
 
     try:
-        if bool(media) != bool(msg.photo):
+        if bool(media) != old_media:
             await edit(kb)
         else:
             await apply_markup(edit, kb)
