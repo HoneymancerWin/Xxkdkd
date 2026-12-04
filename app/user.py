@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.filters import CommandObject, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardRemove
 
 from . import db, shop
 from .config import ADMIN_IDS
@@ -59,8 +59,10 @@ async def start(m: Message, command: CommandObject) -> None:
         else:
             await m.answer(db.setting("receipt_unavailable", u["lang"]))
         return
-    await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
-    if m.chat.type == ChatType.PRIVATE:
+    private = m.chat.type == ChatType.PRIVATE
+    panel = ReplyKeyboardRemove() if private else main_keyboard(u["lang"])
+    await m.answer(db.setting("welcome", u["lang"]), reply_markup=panel, parse_mode="HTML")
+    if private:
         await open_catalog(m, u)
 
 
@@ -301,7 +303,10 @@ async def any_message(m: Message) -> None:
     if mode.startswith("receipt:") and m.chat.type == ChatType.PRIVATE:
         await submit_receipt(m, u, int(mode[8:]))
         return
-    await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
+    if m.chat.type == ChatType.PRIVATE:
+        await open_catalog(m, u)
+    else:
+        await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("n:"))
@@ -355,8 +360,10 @@ async def change_lang(c: CallbackQuery) -> None:
     lang = c.data[5:]
     db.set_user(c.from_user.id, lang=lang)
     await c.answer("✅")
-    await c.message.answer("✅ Язык: Русский" if lang == "ru" else "✅ Language: English", reply_markup=main_keyboard(lang))
-    await show(c, *screen(db.root(), u_of(c), private=c.message.chat.type == ChatType.PRIVATE))
+    private = c.message.chat.type == ChatType.PRIVATE
+    panel = ReplyKeyboardRemove() if private else main_keyboard(lang)
+    await c.message.answer("✅ Язык: Русский" if lang == "ru" else "✅ Language: English", reply_markup=panel)
+    await show(c, *screen(db.root(), u_of(c), private=private))
 
 
 @router.callback_query(F.data.startswith("promo:"))

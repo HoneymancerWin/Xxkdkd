@@ -78,8 +78,8 @@ def rows(buttons: list[InlineKeyboardButton], cols: int) -> list[list[InlineKeyb
     return [buttons[i:i + cols] for i in range(0, len(buttons), cols)]
 
 
-def child_button(child: dict, lang: str, *, primary: bool = False) -> InlineKeyboardButton:
-    label = db.tr(child["label"], lang) or "…"
+def child_button(child: dict, lang: str, *, primary: bool = False, label: str | None = None) -> InlineKeyboardButton:
+    label = label or db.tr(child["label"], lang) or "…"
     emoji_id = child["emoji_id"]
     label = icon_text(label, emoji_id)
     if child["kind"] == "tariff":
@@ -88,6 +88,45 @@ def child_button(child: dict, lang: str, *, primary: bool = False) -> InlineKeyb
               else {"callback_data": f"n:{child['id']}"})
     return InlineKeyboardButton(text=label, icon_custom_emoji_id=emoji_id or None,
                                 style="primary" if primary else None, **action)
+
+
+MAIN_MENU_ROWS = (("claude", "codex"), ("all",), ("reviews", "faq"), ("lang", "manager"))
+MAIN_MENU_LABELS = {
+    "❗️ Вопросы и гарантии": "❗️ Вопросы",
+    "❗️ FAQ & guarantees": "❗️ FAQ",
+    "🌐 Change language": "🌐 Language",
+    "👨‍💼 Помощь менеджера": "👨‍💼 Менеджер",
+    "👨‍💼 Manager help": "👨‍💼 Manager",
+}
+
+
+def main_menu_role(child: dict) -> str:
+    kind = child["kind"]
+    label = re.sub(r"^[^\w]+", "", db.tr(child["label"], "ru")).strip().casefold()
+    if kind == "menu":
+        if "вопрос" in label:
+            return "faq"
+        for brand in ("claude", "codex"):
+            if label == brand or child["photo"] == f"asset:{brand}.jpg":
+                return brand
+    if kind == "text" and "отзыв" in label:
+        return "reviews"
+    return kind
+
+
+def main_menu_rows(children: list[dict], lang: str, cols: int) -> list[list[InlineKeyboardButton]]:
+    roles = {role for row in MAIN_MENU_ROWS for role in row}
+    known = {}
+    extra = []
+    for child in children:
+        role = main_menu_role(child)
+        if role in roles and role not in known:
+            label = db.tr(child["label"], lang)
+            known[role] = child_button(child, lang, primary=role in ("claude", "codex"), label=MAIN_MENU_LABELS.get(label))
+        else:
+            extra.append(child_button(child, lang))
+    menu = [[known[role] for role in row if role in known] for row in MAIN_MENU_ROWS]
+    return [row for row in menu if row] + rows(extra, cols)
 
 
 def nav(n: dict, lang: str) -> list[list[InlineKeyboardButton]]:
@@ -165,7 +204,9 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
         if not n["parent_id"] and private and WEB_APP_URL:
             title = "🛍 Открыть магазин" if lang == "ru" else "🛍 Open shop"
             kb.append([configured_button("shop", title, web_app=WebAppInfo(url=WEB_APP_URL))])
-        if n["parent_id"]:
+        if private and not n["parent_id"]:
+            kb += main_menu_rows(kids, lang, n["cols"])
+        elif n["parent_id"]:
             kb += rows([child_button(c, lang) for c in kids], n["cols"])
         else:
             group = []
