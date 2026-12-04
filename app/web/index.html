@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#121416">
+  <meta name="theme-color" content="#110f17">
   <title>Claude Verification · Магазин</title>
   <link rel="stylesheet" href="./styles.css">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
@@ -12,23 +12,18 @@
 <body>
   <div class="app">
     <header class="top">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">C</span><span>Claude Verification</span></div>
-      <button class="icon-button" id="search-toggle" aria-label="Поиск" aria-expanded="false"><span class="icon search" aria-hidden="true"></span></button>
-      <button class="icon-button" id="top-support" aria-label="Поддержка"><span class="icon headset" aria-hidden="true"></span></button>
+      <button class="icon-button" id="search-toggle" aria-label="Поиск" aria-expanded="false"><span class="icon i-search" aria-hidden="true"></span></button>
+      <h1 class="pill" id="page-title">Каталог</h1>
+      <button class="icon-button" id="top-support" aria-label="Поддержка"><span class="icon i-support" aria-hidden="true"></span></button>
     </header>
     <main>
-      <div class="page-heading" id="page-heading">
-        <h1 id="page-title">Каталог</h1>
-        <p id="winter-caption" hidden></p>
-      </div>
       <p class="notice" id="state" role="status">Загружаем магазин…</p>
       <section id="catalog" hidden aria-labelledby="page-title">
-        <div class="catalog-controls">
-          <label id="search-field" hidden><span class="sr-only">Поиск по каталогу</span><input id="query" type="search" placeholder="Поиск по каталогу" autocomplete="off"></label>
-          <div class="segments" id="services" aria-label="Разделы каталога"></div>
-          <div class="segments categories" id="categories" aria-label="Категории товаров"></div>
-        </div>
+        <label id="search-field" hidden><span class="sr-only">Поиск по каталогу</span><input id="query" type="search" placeholder="Поиск по каталогу" autocomplete="off"></label>
+        <div class="segments" id="services" aria-label="Разделы каталога"></div>
+        <div class="segments categories" id="categories" aria-label="Категории товаров"></div>
         <div id="products" class="products"></div>
+        <div class="perks" id="perks"></div>
         <button type="button" class="support-card" id="catalog-support"></button>
         <p class="independent" id="independent"></p>
       </section>
@@ -38,8 +33,14 @@
     <nav id="navigation" aria-label="Разделы магазина"></nav>
   </div>
   <dialog id="details" aria-labelledby="dialog-title">
-    <header><h2 id="dialog-title"></h2><form method="dialog"><button class="icon-button" id="dialog-close" aria-label="Закрыть">×</button></form></header>
+    <header class="sheet-header">
+      <span class="handle" aria-hidden="true"></span>
+      <button class="icon-button" id="dialog-close" aria-label="Закрыть"></button>
+      <h2 class="pill" id="dialog-title"></h2>
+      <button class="icon-button" id="dialog-action" hidden></button>
+    </header>
     <div id="dialog-body"></div>
+    <footer id="dialog-footer" hidden></footer>
   </dialog>
 </body>
 </html>

@@ -1,4 +1,5 @@
 """Экраны каталога: текст, фото и кнопки берутся из базы. Фото — файлы на диске, у каждого бота свой file_id."""
+import html
 import re
 
 from aiogram import Bot
@@ -6,7 +7,8 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import (CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto,
                            KeyboardButton, Message, ReplyKeyboardMarkup, WebAppInfo)
 
-from . import db, season, shop
+from . import db, reviews, season, shop
+from .descriptions import DESCRIPTIONS
 from .config import BASE, DATA, WEB_APP_URL
 
 PAGE_SIZE = 8
@@ -92,7 +94,9 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
     kb: list[list[InlineKeyboardButton]] = []
     if n["kind"] == "tariff":
         c = shop.checkout(u, n)
-        text = db.tr(n["text"], lang) or f"<b>{db.tr(n['label'], lang)}</b>"
+        description = db.tr(DESCRIPTIONS.get(db.tr(n["label"], "ru")), lang)
+        if not db.tr(n["text"], lang) and description:
+            text += f"\n\n{description}"
         text += f"\n\n💰 {shop.price_label(n['price'])}"
         if c["code"]:
             text += f"\n🏷 {'Промокод' if lang == 'ru' else 'Promo code'} {c['code']['code']}: −{c['code']['percent']:g}%"
@@ -111,6 +115,8 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
             extra.append(b(db.setting("btn_bonus_off" if u["use_bonus"] else "btn_bonus_on", lang) +
                            f" ({shop.usd(u['bonus'])})", f"bonus:{n['id']}"))
         kb.append(extra)
+    elif n["kind"] == "text" and n["parent_id"] == db.root()["id"] and "отзыв" in db.tr(n["label"], "ru").casefold():
+        return review_page(n, lang, page)
     elif n["kind"] == "all":
         items = db.all_tariffs()
         pages = max(1, (len(items) + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -164,7 +170,48 @@ def screen(n: dict, u: dict, page: int = 0, *, private: bool = False) -> tuple[s
             kb.append([configured_button("profile", db.setting("btn_profile", lang), callback_data="profile"),
                        configured_button("orders", db.setting("btn_orders", lang), callback_data="orders")])
     kb += nav(n, lang)
-    return text, db.inherited_photo(n), InlineKeyboardMarkup(inline_keyboard=kb)
+    photo = db.inherited_photo(n)
+    if photo == "asset:catalog.jpg" and season.winter_days() is not None:
+        section = n
+        while section["parent_id"] and section["parent_id"] != db.root()["id"]:
+            section = db.node(section["parent_id"])
+        if section["kind"] == "menu" and "вопрос" in db.tr(section["label"], "ru").casefold():
+            photo = "asset:faq-winter.jpg"
+    return text, photo, InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+def review_page(n: dict, lang: str, page: int) -> tuple[str, str, InlineKeyboardMarkup]:
+    published = reviews.published()
+    size = 4
+    pages = (len(published) + size - 1) // size
+    page = min(max(page, 0), pages - 1)
+    rating = sum(review["stars"] for review in published) / len(published)
+    ru = lang == "ru"
+    title = "Отзывы клиентов" if ru else "Customer reviews"
+    total = f"★ {rating:.1f}/5 · {'отзывов' if ru else 'reviews'}: {len(published)}"
+    text = [f"⭐️ <b>{title}</b>\n{total}"]
+    intro = db.tr(n["text"], lang)
+    if intro and intro not in ("⭐️ <b>Отзывы</b>\n\nЗдесь будут отзывы наших клиентов.", "⭐️ <b>Reviews</b>\n\nCustomer reviews."):
+        text.append(intro if len(intro) <= 800 else html.escape(re.sub(r"<[^>]*>", "", intro)[:800]))
+    entries = published[page * size:(page + 1) * size]
+    for review in entries:
+        date = ".".join(reversed(review["date"].split("-")))
+        archive = " · 💬" if "archive" in review else ""
+        text.append(f"{'★' * review['stars']}{archive} · {date}\n«{html.escape(review['text'])}»")
+    if any("archive" in review for review in entries):
+        text.append("💬 — отзыв из переписки с клиентом (сделка вне бота)" if ru else "💬 — from a customer conversation outside this bot")
+    text.append(f"{'Стр.' if ru else 'Page'} {page + 1}/{pages}")
+    arrows = []
+    if page:
+        arrows.append(b(db.setting("btn_back", lang), f"reviews:{n['id']}:{page - 1}"))
+    if page + 1 < pages:
+        arrows.append(b(db.setting("btn_next", lang), f"reviews:{n['id']}:{page + 1}"))
+    kb = [arrows] if arrows else []
+    if any(review.get("screenshot") for review in entries):
+        kb.append([b("📷 Скриншот: ★★★★★ · 01.12.2026" if ru else "📷 Screenshot: ★★★★★ · 01.12.2026", "reviewphoto")])
+    kb.append([b("✍️ Оставить отзыв" if ru else "✍️ Leave a review", "feedback")])
+    kb.extend(nav(n, lang))
+    return "\n\n".join(text), "", InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 async def apply_markup(action, kb: InlineKeyboardMarkup | None):

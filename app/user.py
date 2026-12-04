@@ -1,7 +1,7 @@
 """Клиентская часть: панель, каталог, оплата, чат с менеджером, заказы, профиль с рефералкой."""
 import html
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -10,7 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from . import db, shop
 from .config import ADMIN_IDS
-from .ui import b, main_keyboard, photo_input, remember_photo, screen, send, show
+from .ui import b, main_keyboard, photo_input, remember_photo, review_page, screen, send, show
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -36,6 +36,20 @@ async def start(m: Message, command: CommandObject) -> None:
         if n and n["kind"] == "tariff":
             await show(m, *screen(n, u))
             return
+    if m.chat.type == ChatType.PRIVATE and ref.startswith("payment_") and ref[8:].isdigit() and len(ref[8:]) < 19:
+        order = pending_transfer(int(ref[8:]), u["id"], m.bot.id)
+        if order:
+            await transfer_instructions(m, u, order)
+        else:
+            await m.answer(db.setting("receipt_unavailable", u["lang"]))
+        return
+    if m.chat.type == ChatType.PRIVATE and ref.startswith("support_") and ref[8:].isdigit() and len(ref[8:]) < 19:
+        order = db.q1("SELECT id FROM orders WHERE id=? AND user_id=?", int(ref[8:]), u["id"])
+        await start_chat(m.bot, m.chat.id, u, order["id"] if order else None)
+        return
+    if m.chat.type == ChatType.PRIVATE and ref == "review":
+        await offer_review(m, u)
+        return
     if m.chat.type == ChatType.PRIVATE and ref.startswith("receipt_") and ref[8:].isdigit() and len(ref[8:]) < 19:
         order_id = int(ref[8:])
         if pending_transfer(order_id, u["id"], m.bot.id):
@@ -45,6 +59,8 @@ async def start(m: Message, command: CommandObject) -> None:
             await m.answer(db.setting("receipt_unavailable", u["lang"]))
         return
     await m.answer(db.setting("welcome", u["lang"]), reply_markup=main_keyboard(u["lang"]), parse_mode="HTML")
+    if m.chat.type == ChatType.PRIVATE:
+        await open_catalog(m, u)
 
 
 async def open_catalog(m: Message, u: dict) -> None:
@@ -106,8 +122,8 @@ async def manager(m: Message, u: dict) -> None:
 PANEL = {"btn_catalog": open_catalog, "btn_orders": my_orders, "btn_profile": profile, "btn_manager": manager}
 
 
-async def start_chat(bot: Bot, chat_id: int, u: dict) -> None:
-    db.set_user(u["id"], mode="support")
+async def start_chat(bot: Bot, chat_id: int, u: dict, order_id: int | None = None) -> None:
+    db.set_user(u["id"], mode=f"support:{order_id}" if order_id else "support")
     await bot.send_message(chat_id, db.setting("chat_start", u["lang"]), parse_mode="HTML",
                            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_end_chat", u["lang"]),
                                                                                   "endchat")]]))
@@ -167,6 +183,80 @@ async def submit_receipt(m: Message, u: dict, order_id: int) -> None:
         inline_keyboard=[[b(db.setting("btn_write_manager", lang), "chat")]]))
 
 
+def reviewable_order(user_id: int) -> dict | None:
+    return db.q1("SELECT id FROM orders WHERE user_id=? AND status='done' "
+                 "AND NOT EXISTS (SELECT 1 FROM feedback WHERE order_id=orders.id) ORDER BY id DESC LIMIT 1", user_id)
+
+
+async def offer_review(m: Message, u: dict) -> None:
+    order = reviewable_order(u["id"])
+    ru = u["lang"] == "ru"
+    if not order:
+        await m.answer("Оставить отзыв можно после выполнения заказа." if ru else "You can review a completed order.")
+        return
+    buttons = [b(str(stars), f"feedback:{order['id']}:{stars}") for stars in range(1, 6)]
+    await m.answer((f"Оцените заказ #{order['id']} от 1 до 5." if ru else f"Rate order #{order['id']} from 1 to 5."),
+                   reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]))
+
+
+async def receive_review(m: Message, u: dict, mode: str) -> None:
+    _, order_id, stars = mode.split(":")
+    ru = u["lang"] == "ru"
+    text = (m.text or "").strip()
+    if not 1 <= len(text) <= 500:
+        await m.answer("Пришлите отзыв текстом до 500 символов." if ru else "Send a text review up to 500 characters.")
+        return
+    date = datetime.now(timezone.utc).date().isoformat()
+    result = db.ex("INSERT OR IGNORE INTO feedback(order_id, user_id, date, stars, text) "
+                   "SELECT id, user_id, ?, ?, ? FROM orders WHERE id=? AND user_id=? AND status='done'",
+                   date, int(stars), text, int(order_id), u["id"])
+    db.set_user(u["id"], mode="")
+    if not result.rowcount:
+        await m.answer("Отзыв по этому заказу уже отправлен или заказ недоступен." if ru else "This order cannot be reviewed again.")
+        return
+    await m.answer("Спасибо! Отправили отзыв на проверку." if ru else "Thanks! Your review was sent for moderation.")
+    review_id = result.lastrowid
+    await shop.notify_admins(m.bot, f'⭐️ <b>Отзыв по заказу #{order_id}</b> · {stars}/5\n\n{html.escape(text)}',
+                             InlineKeyboardMarkup(inline_keyboard=[[
+                                 b("Опубликовать", f"fb:published:{review_id}"), b("Отклонить", f"fb:rejected:{review_id}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^reviews:\d+:\d+$"))
+async def change_review_page(c: CallbackQuery) -> None:
+    _, node_id, page = c.data.split(":")
+    await c.answer()
+    n = db.node(int(node_id))
+    if n and n["kind"] == "text" and n["parent_id"] == db.root()["id"] and "отзыв" in db.tr(n["label"], "ru").casefold():
+        await show(c, *review_page(n, u_of(c)["lang"], int(page)))
+
+
+@router.callback_query(F.data == "reviewphoto", F.message.chat.type == ChatType.PRIVATE)
+async def review_photo(c: CallbackQuery) -> None:
+    await c.answer()
+    await send(c.bot, c.message.chat.id, "Скриншот отзыва · 01.12.2026", "asset:review-screenshot.png", None)
+
+
+@router.callback_query(F.data == "feedback", F.message.chat.type == ChatType.PRIVATE)
+async def review_offer(c: CallbackQuery) -> None:
+    await c.answer()
+    await offer_review(c.message, u_of(c))
+
+
+@router.callback_query(F.data.regexp(r"^feedback:\d+:[1-5]$"), F.message.chat.type == ChatType.PRIVATE)
+async def review_rating(c: CallbackQuery) -> None:
+    u = u_of(c)
+    order_id, stars = c.data.split(":")[1:]
+    order = db.q1("SELECT id FROM orders WHERE id=? AND user_id=? AND status='done' "
+                  "AND NOT EXISTS (SELECT 1 FROM feedback WHERE order_id=orders.id)", int(order_id), u["id"])
+    ru = u["lang"] == "ru"
+    if not order:
+        await c.answer("Заказ недоступен." if ru else "Order unavailable.", show_alert=True)
+        return
+    db.set_user(u["id"], mode=f"feedback:{order_id}:{stars}")
+    await c.answer()
+    await c.message.answer("Напишите отзыв одним сообщением до 500 символов." if ru else "Write your review in a single message (up to 500 characters).")
+
+
 @router.message()
 async def any_message(m: Message) -> None:
     u = u_of(m)
@@ -177,8 +267,13 @@ async def any_message(m: Message) -> None:
             await handler(m, u)
             return
     mode = u["mode"]
-    if mode == "support":
-        await relay_to_admins(m, u, "💬 Сообщение в чат поддержки")
+    if mode == "support" or mode.startswith("support:"):
+        order_id = mode.partition(":")[2]
+        suffix = f" · заказ #{order_id}" if order_id else ""
+        await relay_to_admins(m, u, "💬 Сообщение в чат поддержки" + suffix)
+        return
+    if mode.startswith("feedback:") and m.chat.type == ChatType.PRIVATE:
+        await receive_review(m, u, mode)
         return
     if mode.startswith("promo:"):
         code = db.q1("SELECT * FROM promo_codes WHERE code=?", (m.text or "").strip().upper())
@@ -297,23 +392,33 @@ async def pay(c: CallbackQuery) -> None:
     if method == "qr" and not media:
         await c.answer("QR недоступен" if lang == "ru" else "QR code unavailable", show_alert=True)
         return
-    details = db.setting("card_details")
     me = await c.bot.me()
     order = shop.create_order(c.bot, u, n, method, me.username)
     if order["amount"] <= 0:  # всё покрыли бонусы
         await c.answer()
         await shop.mark_paid(c.bot, order["id"])
         return
-    order_id = order["id"]
+    await c.answer()
+    await transfer_instructions(c.message, u, order)
+
+
+async def transfer_instructions(m: Message, u: dict, order: dict) -> None:
+    method, order_id, lang = order["method"], order["id"], u["lang"]
+    qr = db.setting("qr_photo") if method == "qr" else ""
+    media = photo_input(m.bot, qr) if qr else None
+    if method not in shop.pay_methods() or (method == "qr" and not media):
+        text = "Способ оплаты недоступен. Напишите менеджеру." if lang == "ru" else "Payment method unavailable. Contact support."
+        await m.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b(db.setting("btn_write_manager", lang), "chat")]]))
+        return
     text = db.setting(f"{method}_text", lang).replace("{order}", str(order_id)).replace("{rub}", shop.order_rub(order))
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
         [b(db.setting("btn_receipt", lang), f"receipt:{order_id}")],
         [b(db.setting("btn_write_manager", lang), "chat")],
     ])
     db.set_user(u["id"], mode=f"receipt:{order_id}")
-    await c.answer()
     if method == "qr":
-        msg = await c.message.answer_photo(media, caption=text, parse_mode="HTML", reply_markup=keyboard)
-        remember_photo(c.bot, qr, msg)
+        msg = await m.answer_photo(media, caption=text, parse_mode="HTML", reply_markup=keyboard)
+        remember_photo(m.bot, qr, msg)
     else:
-        await c.message.answer(text.replace("{details}", html.escape(details)), parse_mode="HTML", reply_markup=keyboard)
+        await m.answer(text.replace("{details}", html.escape(db.setting("card_details"))), parse_mode="HTML",
+                       reply_markup=keyboard)

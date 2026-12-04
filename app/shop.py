@@ -63,7 +63,11 @@ def checkout(u: dict, n: dict) -> dict:
     code = db.q1("SELECT * FROM promo_codes WHERE code=?", u["promo"]) if u["promo"] else None
     if code:
         price = round(price * (1 - code["percent"] / 100), 2)
-    bonus = round(min(u["bonus"], price), 2) if u["use_bonus"] else 0.0
+    bonus = 0.0
+    if u["use_bonus"]:
+        held = db.q1("SELECT COALESCE(SUM(bonus_used), 0) AS total FROM orders WHERE user_id=? "
+                     "AND status IN ('pending', 'review')", u["id"])["total"]
+        bonus = round(min(max(0, u["bonus"] - held), price), 2)
     return {"price": price, "code": code, "bonus": bonus, "amount": round(price - bonus, 2)}
 
 
@@ -145,14 +149,14 @@ def pay_methods() -> list[str]:
 
 # ---------- заказы ----------
 
-def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str) -> dict:
+def create_order(bot: Bot, u: dict, n: dict, method: str, me_username: str, request_id: str | None = None) -> dict:
     c = checkout(u, n)
     amount_rub = round(c["amount"] * db.num("rate", 100))
     order_id = db.ex("INSERT INTO orders(user_id, node_id, title, base, amount, promo, bonus_used, method, bot_id, bot, "
-                     "created_at, amount_rub) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     "created_at, amount_rub, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      u["id"], n["id"], db.tr(n["label"], "ru"),
                      n["price"], c["amount"], c["code"]["code"] if c["code"] else "", c["bonus"], method, bot.id,
-                     f"@{me_username}", int(time.time()), amount_rub).lastrowid
+                     f"@{me_username}", int(time.time()), amount_rub, request_id).lastrowid
     return db.q1("SELECT * FROM orders WHERE id=?", order_id)
 
 
@@ -188,7 +192,7 @@ async def mark_paid(bot: Bot, order_id: int) -> bool:
         db.ex("UPDATE users SET bonus=MAX(0, bonus-?), use_bonus=0 WHERE id=?", o["bonus_used"], u["id"])
     if o["promo"]:
         db.ex("UPDATE promo_codes SET uses=uses+1 WHERE code=?", o["promo"])
-        db.set_user(u["id"], promo="")
+        db.ex("UPDATE users SET promo='' WHERE id=? AND promo=?", u["id"], o["promo"])
     if u["referrer"]:
         reward = round((o["amount"] + o["bonus_used"]) * db.num("ref_percent", 5) / 100, 2)
         if reward > 0:

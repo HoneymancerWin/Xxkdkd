@@ -66,7 +66,7 @@ def home_kb(lang: str) -> InlineKeyboardMarkup:
         [b("📝 Кнопки и тексты", "ad:texts"), b("📷 QR для оплаты", "ad:qr")],
         [b("💳 Реквизиты для оплаты", "ad:card")],
         [b("✨ Премиум-эмодзи", "ad:emojis")],
-        [b("📦 Заказы", "ad:orders")],
+        [b("📦 Заказы", "ad:orders"), b("⭐️ Отзывы на проверке", "ad:feedback")],
         [b(f"🌐 Язык редактирования: {lang.upper()} (сменить)", "ad:lang")],
     ])
 
@@ -348,6 +348,37 @@ async def cb_done(c: CallbackQuery) -> None:
     db.ex("UPDATE orders SET status='done' WHERE id=?", int(c.data[8:]))
     await c.answer("Отмечен выполненным")
     await c.message.edit_reply_markup(reply_markup=None)
+
+
+@router.callback_query(F.data == "ad:feedback")
+async def pending_feedback(c: CallbackQuery) -> None:
+    await c.answer()
+    pending = db.q("SELECT id, order_id, text FROM feedback WHERE status='pending' ORDER BY id LIMIT 15")
+    kb = [[b(f"#{entry['order_id']} · {entry['text'][:40]}", f"ad:feedback:{entry['id']}")] for entry in pending]
+    kb.append([b("« Назад", "ad:home")])
+    await edit(c, "Отзывы на проверке" if pending else "Нет отзывов на проверке", InlineKeyboardMarkup(inline_keyboard=kb))
+
+
+@router.callback_query(F.data.regexp(r"^ad:feedback:\d+$"))
+async def view_feedback(c: CallbackQuery) -> None:
+    review = db.q1("SELECT * FROM feedback WHERE id=? AND status='pending'", int(c.data.split(":")[-1]))
+    if not review:
+        await pending_feedback(c)
+        return
+    review_id = review["id"]
+    await c.answer()
+    await edit(c, f"Заказ #{review['order_id']} · {review['stars']}/5\n\n{html.escape(review['text'])}",
+               InlineKeyboardMarkup(inline_keyboard=[
+                   [b("Опубликовать", f"fb:published:{review_id}"), b("Отклонить", f"fb:rejected:{review_id}")],
+                   [b("« Назад", "ad:feedback")]]))
+
+
+@router.callback_query(F.data.regexp(r"^fb:(published|rejected):\d+$"))
+async def moderate_feedback(c: CallbackQuery) -> None:
+    _, status, review_id = c.data.split(":")
+    updated = db.ex("UPDATE feedback SET status=? WHERE id=? AND status='pending'", status, int(review_id)).rowcount
+    await c.answer(("Отзыв опубликован" if status == "published" else "Отзыв отклонён") if updated else "Отзыв уже обработан")
+    await c.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=[[b("К отзывам", "ad:feedback")]]))
 
 
 # ---------- ввод значений ----------

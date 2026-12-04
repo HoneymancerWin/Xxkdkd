@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS orders(
 CREATE TABLE IF NOT EXISTS promo_codes(code TEXT PRIMARY KEY, percent REAL, uses INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS support_map(
   bot_id INTEGER, chat_id INTEGER, msg_id INTEGER, user_id INTEGER, PRIMARY KEY(bot_id, chat_id, msg_id));
+CREATE TABLE IF NOT EXISTS feedback(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER UNIQUE NOT NULL, user_id INTEGER NOT NULL,
+  date TEXT NOT NULL, stars INTEGER NOT NULL CHECK(stars BETWEEN 1 AND 5), text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending');
 """
 
 L = lambda ru, en=None: {"ru": ru, "en": en or ru}
@@ -298,6 +302,9 @@ def init() -> None:
         ex("ALTER TABLE nodes ADD COLUMN emoji_id TEXT NOT NULL DEFAULT ''")
     if "amount_rub" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
         ex("ALTER TABLE orders ADD COLUMN amount_rub INTEGER")
+    if "request_id" not in {column["name"] for column in q("PRAGMA table_info(orders)")}:
+        ex("ALTER TABLE orders ADD COLUMN request_id TEXT")
+    ex("CREATE UNIQUE INDEX IF NOT EXISTS order_request ON orders(bot_id, user_id, request_id)")
     for key, value in DEFAULT_SETTINGS.items():
         ex("INSERT OR IGNORE INTO settings VALUES (?, ?)", key, json.dumps(value, ensure_ascii=False))
     for lang, old in (
